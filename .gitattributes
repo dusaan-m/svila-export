@@ -1,0 +1,2 @@
+*_templ.go linguist-generated=true
+internal/web/static/vendor/** linguist-vendored=true

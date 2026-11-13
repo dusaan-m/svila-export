@@ -1,0 +1,8 @@
+/bin/
+/data/
+/svila-export
+.env
+*.db
+*.db-wal
+*.db-shm
+coverage.out
