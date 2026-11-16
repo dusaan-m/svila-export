@@ -132,6 +132,33 @@ func (s *Store) execExpectRow(ctx context.Context, op, query string, args ...any
 	return nil
 }
 
+func (s *Store) execExpectJob(ctx context.Context, id, op, query string, args ...any) (*Job, error) {
+	if err := s.execExpectRow(ctx, op, query, args...); err != nil {
+		return nil, err
+	}
+	return s.GetJob(ctx, id)
+}
+
+func (s *Store) execGuardedJob(ctx context.Context, id, op, query string, args ...any) (*Job, error) {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("rows affected %s: %w", op, err)
+	}
+	if n == 0 {
+		if _, getErr := s.GetJob(ctx, id); errors.Is(getErr, ErrNotFound) {
+			return nil, ErrNotFound
+		} else if getErr != nil {
+			return nil, getErr
+		}
+		return nil, ErrInvalidJobState
+	}
+	return s.GetJob(ctx, id)
+}
+
 func nullString(s string) sql.NullString {
 	if s == "" {
 		return sql.NullString{}
