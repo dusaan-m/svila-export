@@ -21,5 +21,6 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/pressly/goose/v3 v3.30.2
 	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.63.0
 )
