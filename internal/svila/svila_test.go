@@ -1,8 +1,15 @@
 package svila
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -305,6 +312,10 @@ func TestColdArchiveMediaStorageDetection(t *testing.T) {
 			if got := m.IsColdArchived(); got != tc.want {
 				t.Fatalf("IsColdArchived() = %v, want %v", got, tc.want)
 			}
+			item := LibraryItem{MediaStorageStatus: m.MediaStorageStatus, Metadata: m}
+			if got := item.IsColdArchived(); got != tc.want {
+				t.Fatalf("LibraryItem.IsColdArchived() = %v, want %v", got, tc.want)
+			}
 		})
 	}
 }
@@ -467,4 +478,364 @@ func TestRenderTitle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClientResolveVideo(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/accounts:signInWithPassword", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") != "test-api-key" {
+			t.Fatalf("unexpected API key: %q", r.URL.Query().Get("key"))
+		}
+		var req firebaseSignInRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode sign-in: %v", err)
+		}
+		if req.Email != "player@example.com" || req.Password != "secret" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"INVALID_PASSWORD"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"idToken":"tok-123","localId":"uid-owner","email":"player@example.com","refreshToken":"ref-1","expiresIn":"3600"}`))
+	})
+	mux.HandleFunc("/v1/projects/test-proj/databases/(default)/documents/recordingSessions/VbmQWcfF5qwkouckdD9s", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-123" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"name": "projects/test-proj/databases/(default)/documents/recordingSessions/VbmQWcfF5qwkouckdD9s",
+			"fields": {
+				"recordingSessionUrl": {"stringValue": "` + samplePlaylistURL + `"},
+				"clubName": {"stringValue": "Padel Arena"},
+				"courtName": {"stringValue": "Court 4"},
+				"startTime": {"integerValue": "1782840600000"},
+				"duration": {"integerValue": "5400000"},
+				"status": {"stringValue": "COMPLETED"}
+			}
+		}`))
+	})
+	mux.HandleFunc("/v1/projects/test-proj/databases/(default)/documents/recordingSessions/missing123", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/v1/projects/test-proj/databases/(default)/documents/recordingSessions/forbidden1", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	mux.HandleFunc("/v1/projects/test-proj/databases/(default)/documents/recordingSessions/notready12", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"name":".../notready12","fields":{"status":{"stringValue":"PROCESSING"}}}`))
+	})
+	mux.HandleFunc("/v1/projects/test-proj/databases/(default)/documents/recordingSessions/coldarch123", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"name": "projects/test-proj/databases/(default)/documents/recordingSessions/coldarch123",
+			"fields": {
+				"recordingSessionUrl": {"stringValue": "` + samplePlaylistURL + `"},
+				"status": {"stringValue": "COMPLETED"},
+				"mediaStorage": {
+					"mapValue": {
+						"fields": {
+							"status": {"stringValue": "COLD"},
+							"archive": {
+								"mapValue": {
+									"fields": {
+										"bucket": {"stringValue": "svila-cold-archive-prod"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewClient(ClientOptions{
+		APIKey:           "test-api-key",
+		ProjectID:        "test-proj",
+		IdentityBaseURL:  srv.URL + "/v1",
+		FirestoreBaseURL: srv.URL + "/v1",
+		HTTPClient:       srv.Client(),
+	})
+
+	var progressSteps []string
+	res, err := client.ResolveVideo(
+		context.Background(),
+		Credentials{Email: "player@example.com", Password: "secret"},
+		"https://app.svila.ai/videos/VbmQWcfF5qwkouckdD9s",
+		ResolveOptions{
+			TitleTemplate: "{club} - {court} ({dd}.{mm}.{yyyy})",
+			OnProgress:    func(s string) { progressSteps = append(progressSteps, s) },
+		},
+	)
+	if err != nil {
+		t.Fatalf("ResolveVideo failed: %v", err)
+	}
+	if res.VideoID != "VbmQWcfF5qwkouckdD9s" || res.PlaylistURL != samplePlaylistURL || res.MatchDate != "2026-06-30" {
+		t.Fatalf("unexpected ResolvedVideo: %+v", res)
+	}
+	if res.Title != "Padel Arena - Court 4 (30.06.2026)" {
+		t.Fatalf("unexpected Title: %q", res.Title)
+	}
+	if len(progressSteps) < 4 {
+		t.Fatalf("expected multiple progress messages, got %v", progressSteps)
+	}
+
+	// Error paths
+	if _, err := client.ResolveVideo(context.Background(), Credentials{}, "https://app.svila.ai/videos/VbmQWcfF5qwkouckdD9s", ResolveOptions{}); !errors.Is(err, ErrMissingCredentials) {
+		t.Fatalf("expected ErrMissingCredentials, got %v", err)
+	}
+	if _, err := client.ResolveVideo(context.Background(), Credentials{Email: "player@example.com", Password: "wrong"}, "https://app.svila.ai/videos/VbmQWcfF5qwkouckdD9s", ResolveOptions{}); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed, got %v", err)
+	}
+	if _, err := client.ResolveVideo(context.Background(), Credentials{Email: "player@example.com", Password: "secret"}, "https://app.svila.ai/videos/missing123", ResolveOptions{}); !errors.Is(err, ErrVideoNotFound) {
+		t.Fatalf("expected ErrVideoNotFound, got %v", err)
+	}
+	if _, err := client.ResolveVideo(context.Background(), Credentials{Email: "player@example.com", Password: "secret"}, "https://app.svila.ai/videos/forbidden1", ResolveOptions{}); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied, got %v", err)
+	}
+	if _, err := client.ResolveVideo(context.Background(), Credentials{Email: "player@example.com", Password: "secret"}, "https://app.svila.ai/videos/notready12", ResolveOptions{}); !errors.Is(err, ErrPlaylistNotReady) {
+		t.Fatalf("expected ErrPlaylistNotReady, got %v", err)
+	}
+	if _, err := client.ResolveVideo(context.Background(), Credentials{Email: "player@example.com", Password: "secret"}, "https://app.svila.ai/videos/coldarch123", ResolveOptions{}); !errors.Is(err, ErrColdArchived) {
+		t.Fatalf("expected ErrColdArchived, got %v", err)
+	} else if !strings.Contains(strings.ToLower(err.Error()), "cold archive") || !strings.Contains(strings.ToLower(err.Error()), "restore") {
+		t.Fatalf("expected user-friendly cold archive message, got %q", err.Error())
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.ResolveVideo(canceledCtx, Credentials{Email: "player@example.com", Password: "secret"}, "https://app.svila.ai/videos/VbmQWcfF5qwkouckdD9s", ResolveOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestClientListRecordings(t *testing.T) {
+	fixedNow := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("owned_and_shared_merged_deduped_sorted", func(t *testing.T) {
+		var sawOwned, sawShared bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/accounts:signInWithPassword" {
+				_, _ = w.Write([]byte(`{"idToken":"tok-lib","localId":"uid-owner","email":"u@example.com","expiresIn":"3600"}`))
+				return
+			}
+			if r.URL.Path != "/v1/projects/test-proj/databases/(default)/documents:runQuery" {
+				t.Fatalf("unexpected path: %s", r.URL.Path)
+			}
+			if r.Header.Get("Authorization") != "Bearer tok-lib" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			bodyBytes, _ := io.ReadAll(r.Body)
+			bodyStr := string(bodyBytes)
+
+			var parsed map[string]any
+			if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+				t.Fatalf("invalid runQuery JSON: %v", err)
+			}
+			sq := parsed["structuredQuery"].(map[string]any)
+			if _, ok := sq["limit"].(float64); !ok {
+				t.Fatalf("expected numeric limit in structuredQuery, got %T", sq["limit"])
+			}
+
+			if strings.Contains(bodyStr, `"fieldPath":"userId"`) && strings.Contains(bodyStr, `"NOT_IN"`) {
+				sawOwned = true
+				_, _ = w.Write([]byte(`[
+					{"document":{"name":"projects/test-proj/databases/(default)/documents/recordingSessions/ownedOlder","fields":{
+						"sessionName":{"stringValue":"Morning Match"},
+						"recordingSessionUrl":{"stringValue":"https://cdn2.smartcourt.ai/club/2026-06-29/ownedOlder/modified_playlist.m3u8"},
+						"status":{"stringValue":"COMPLETED"},
+						"startTime":{"integerValue":"1782720000000"},
+						"clubName":{"stringValue":"Club One"},
+						"deviceName":{"stringValue":"Court 1"}
+					}}},
+					{"document":{"name":"projects/test-proj/databases/(default)/documents/recordingSessions/processingVid","fields":{
+						"status":{"stringValue":"PROCESSING"},
+						"createdAt":{"integerValue":"1782880000000"}
+					}}}
+				]`))
+				return
+			}
+			if strings.Contains(bodyStr, `"fieldPath":"sharedWith"`) && strings.Contains(bodyStr, `"ARRAY_CONTAINS"`) {
+				sawShared = true
+				_, _ = w.Write([]byte(`[
+					{"document":{"name":"projects/test-proj/databases/(default)/documents/recordingSessions/ownedOlder","fields":{
+						"sessionName":{"stringValue":"Duplicate Shared Name"},
+						"recordingSessionUrl":{"stringValue":"https://cdn2.smartcourt.ai/club/2026-06-29/ownedOlder/modified_playlist.m3u8"},
+						"status":{"stringValue":"COMPLETED"},
+						"startTime":{"integerValue":"1782720000000"}
+					}}},
+					{"document":{"name":"projects/test-proj/databases/(default)/documents/recordingSessions/sharedNewest","fields":{
+						"sessionName":{"stringValue":"Shared Match"},
+						"recordingSessionUrl":{"stringValue":"https://cdn2.smartcourt.ai/club/2026-06-30/sharedNewest/modified_playlist.m3u8"},
+						"status":{"stringValue":"COMPLETED"},
+						"startTime":{"integerValue":"1782840600000"},
+						"courtName":{"stringValue":"Center Court"}
+					}}}
+				]`))
+				return
+			}
+			t.Fatalf("unexpected runQuery payload: %s", bodyStr)
+		}))
+		defer srv.Close()
+
+		client := NewClient(ClientOptions{
+			ProjectID:        "test-proj",
+			IdentityBaseURL:  srv.URL + "/v1",
+			FirestoreBaseURL: srv.URL + "/v1",
+			HTTPClient:       srv.Client(),
+			Now:              func() time.Time { return fixedNow },
+		})
+
+		res, err := client.ListRecordings(context.Background(), Credentials{Email: "u@example.com", Password: "pw"}, LibraryListOptions{Limit: 10})
+		if err != nil {
+			t.Fatalf("ListRecordings failed: %v", err)
+		}
+		if !sawOwned || !sawShared {
+			t.Fatalf("expected both owned and shared queries, got owned=%v shared=%v", sawOwned, sawShared)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("unexpected warnings: %v", res.Warnings)
+		}
+		if len(res.Items) != 3 {
+			t.Fatalf("expected 3 deduped items, got %d: %+v", len(res.Items), res.Items)
+		}
+		if res.Items[0].VideoID != "processingVid" || res.Items[0].Playable {
+			t.Fatalf("expected newest item first and unplayable, got %+v", res.Items[0])
+		}
+		if res.Items[1].VideoID != "sharedNewest" || !res.Items[1].Shared || !res.Items[1].Playable {
+			t.Fatalf("expected sharedNewest second as shared+playable, got %+v", res.Items[1])
+		}
+		if res.Items[2].VideoID != "ownedOlder" || res.Items[2].Shared || res.Items[2].Title != "Morning Match" {
+			t.Fatalf("expected ownedOlder third with owned copy preserved, got %+v", res.Items[2])
+		}
+	})
+
+	t.Run("empty_results_and_fallback_and_shared_warning", func(t *testing.T) {
+		var queryCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/accounts:signInWithPassword" {
+				_, _ = w.Write([]byte(`{"idToken":"tok-lib","localId":"uid-owner","email":"u@example.com","expiresIn":"3600"}`))
+				return
+			}
+			bodyBytes, _ := io.ReadAll(r.Body)
+			bodyStr := string(bodyBytes)
+			n := queryCount.Add(1)
+			if n == 1 && strings.Contains(bodyStr, `"NOT_IN"`) {
+				// Simulate Firestore FAILED_PRECONDITION on composite query -> triggers fallback.
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"requires index"}}`))
+				return
+			}
+			if strings.Contains(bodyStr, `"fieldPath":"userId"`) {
+				_, _ = w.Write([]byte(`[
+					{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/deletedVid","fields":{"status":{"stringValue":"DELETED"}}}},
+					{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/validOwned","fields":{"status":{"stringValue":"COMPLETED"},"recordingSessionUrl":{"stringValue":"` + samplePlaylistURL + `"}}}}
+				]`))
+				return
+			}
+			// Shared query fails with 500 -> should warn gracefully without failing owned results.
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"code":500,"status":"INTERNAL","message":"boom"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewClient(ClientOptions{
+			ProjectID:        "p",
+			IdentityBaseURL:  srv.URL + "/v1",
+			FirestoreBaseURL: srv.URL + "/v1",
+			HTTPClient:       srv.Client(),
+			Now:              func() time.Time { return fixedNow },
+		})
+
+		res, err := client.ListRecordings(context.Background(), Credentials{Email: "u@example.com", Password: "pw"}, LibraryListOptions{})
+		if err != nil {
+			t.Fatalf("expected fallback+partial success, got err: %v", err)
+		}
+		if len(res.Items) != 1 || res.Items[0].VideoID != "validOwned" {
+			t.Fatalf("expected 1 validOwned item (DELETED filtered), got %+v", res.Items)
+		}
+		if len(res.Warnings) != 1 {
+			t.Fatalf("expected 1 shared warning, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("empty_runquery_readtime_row", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/accounts:signInWithPassword" {
+				_, _ = w.Write([]byte(`{"idToken":"tok-lib","localId":"uid-owner","email":"u@example.com","expiresIn":"3600"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"readTime":"2026-07-01T12:00:00Z"}]`))
+		}))
+		defer srv.Close()
+
+		client := NewClient(ClientOptions{
+			ProjectID:        "p",
+			IdentityBaseURL:  srv.URL + "/v1",
+			FirestoreBaseURL: srv.URL + "/v1",
+			HTTPClient:       srv.Client(),
+			Now:              func() time.Time { return fixedNow },
+		})
+		res, err := client.ListRecordings(context.Background(), Credentials{Email: "u@example.com", Password: "pw"}, LibraryListOptions{ExcludeShared: true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(res.Items) != 0 || len(res.Warnings) != 0 {
+			t.Fatalf("expected empty library result, got %+v", res)
+		}
+	})
+
+	t.Run("cold_archived_recording_marked_unplayable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/accounts:signInWithPassword" {
+				_, _ = w.Write([]byte(`{"idToken":"tok-lib","localId":"uid-owner","email":"u@example.com","expiresIn":"3600"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`[
+				{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/coldArch01","fields":{
+					"status":{"stringValue":"COMPLETED"},
+					"recordingSessionUrl":{"stringValue":"` + samplePlaylistURL + `"},
+					"clubName":{"stringValue":"Archive Club"},
+					"mediaStorage":{"mapValue":{"fields":{
+						"status":{"stringValue":"COLD"},
+						"archive":{"mapValue":{"fields":{"bucket":{"stringValue":"svila-cold-archive-prod"}}}}
+					}}}
+				}}}
+			]`))
+		}))
+		defer srv.Close()
+
+		client := NewClient(ClientOptions{
+			ProjectID:        "p",
+			IdentityBaseURL:  srv.URL + "/v1",
+			FirestoreBaseURL: srv.URL + "/v1",
+			HTTPClient:       srv.Client(),
+			Now:              func() time.Time { return fixedNow },
+		})
+		res, err := client.ListRecordings(context.Background(), Credentials{Email: "u@example.com", Password: "pw"}, LibraryListOptions{ExcludeShared: true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(res.Items) != 1 {
+			t.Fatalf("expected 1 item, got %d", len(res.Items))
+		}
+		item := res.Items[0]
+		if item.VideoID != "coldArch01" {
+			t.Fatalf("unexpected VideoID: %q", item.VideoID)
+		}
+		if item.Playable {
+			t.Fatal("expected cold-archived item to have Playable=false")
+		}
+		if item.PlaylistURL != "" {
+			t.Fatalf("expected dead PlaylistURL cleared, got %q", item.PlaylistURL)
+		}
+		if item.MediaStorageStatus != "COLD" || !item.IsColdArchived() {
+			t.Fatalf("expected MediaStorageStatus=COLD and IsColdArchived()=true, got %q / %v", item.MediaStorageStatus, item.IsColdArchived())
+		}
+		if item.MatchDate != "2026-06-30" {
+			t.Fatalf("expected MatchDate=2026-06-30 derived from recordingSessionUrl, got %q", item.MatchDate)
+		}
+	})
 }
