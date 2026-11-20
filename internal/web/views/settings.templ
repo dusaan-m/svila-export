@@ -1,0 +1,287 @@
+package views
+
+import (
+	"fmt"
+)
+
+templ SettingsPage(data SettingsData) {
+	@AppShell(data.Meta) {
+		if data.SavedBanner {
+			<div class="alert alert-emerald" role="status">
+				<div class="alert-title">Settings saved</div>
+				<div>Your preferences and encrypted credentials have been updated in SQLite.</div>
+			</div>
+		}
+		if data.ErrorMsg != "" {
+			<div class="alert alert-red" role="alert">
+				<div class="alert-title">Could not save settings</div>
+				<div>{ data.ErrorMsg }</div>
+			</div>
+		}
+		<form class="stack" method="post" action="/settings">
+			<section id="svila-account" class="card">
+				<div class="card-header">
+					<div>
+						<h1 class="card-title">Svila Account</h1>
+						<p class="card-subtitle">Encrypted at rest with AES-256-GCM before storage.</p>
+					</div>
+					if data.HasSvilaPass {
+						<span class="chip chip-emerald">
+							<span class="chip-dot"></span>
+							Password saved
+						</span>
+					} else {
+						<span class="chip chip-neutral">Not saved</span>
+					}
+				</div>
+				<div class="stack">
+					<div class="field-grid">
+						<div class="field">
+							<label for="svila_email">Svila email</label>
+							<input
+								id="svila_email"
+								name="svila_email"
+								type="email"
+								autocomplete="email"
+								value={ data.Settings.SvilaEmail }
+								placeholder="player@example.com"
+							/>
+						</div>
+						<div class="field">
+							<label for="svila_password">Svila password</label>
+							<input
+								id="svila_password"
+								name="svila_password"
+								type="password"
+								autocomplete="new-password"
+								placeholder={ svilaPasswordPlaceholder(data.HasSvilaPass) }
+							/>
+						</div>
+					</div>
+					if data.HasSvilaPass {
+						<label class="toggle-row">
+							<span class="toggle-copy">
+								<span class="toggle-title">Clear saved Svila password</span>
+								<span class="field-hint">Removes the encrypted Svila password from SQLite.</span>
+							</span>
+							<input class="toggle-switch" type="checkbox" name="clear_svila_password" value="1"/>
+						</label>
+					}
+				</div>
+			</section>
+			<section class="card">
+				<div class="card-header">
+					<div>
+						<h2 class="card-title">Upload Defaults</h2>
+						<p class="card-subtitle">Applied automatically to new transfers (editable pre-upload).</p>
+					</div>
+				</div>
+				<div class="stack">
+					<div class="field">
+						<label for="default_title_template">Default title template</label>
+						<input
+							id="default_title_template"
+							name="default_title_template"
+							type="text"
+							maxlength="200"
+							value={ data.Settings.DefaultTitleTemplate }
+							required
+						/>
+						@TitlePlaceholderHint()
+					</div>
+					<div class="field">
+						<label for="default_description">Default description</label>
+						<textarea id="default_description" name="default_description" maxlength="5000">{ data.Settings.DefaultDescription }</textarea>
+					</div>
+					<div class="field-grid">
+						<div class="field">
+							<label for="default_privacy">Default privacy</label>
+							<select id="default_privacy" name="default_privacy">
+								<option value="private" selected?={ data.Settings.DefaultPrivacy == "private" }>Private</option>
+								<option value="unlisted" selected?={ data.Settings.DefaultPrivacy == "unlisted" }>Unlisted</option>
+								<option value="public" selected?={ data.Settings.DefaultPrivacy == "public" }>Public</option>
+							</select>
+						</div>
+					</div>
+					<label class="toggle-row">
+						<span class="toggle-copy">
+							<span class="toggle-title">Upload to YouTube by default</span>
+							<span class="field-hint">Disable to default new jobs to Download-only mode.</span>
+						</span>
+						<input
+							class="toggle-switch"
+							type="checkbox"
+							name="default_upload_enabled"
+							value="1"
+							checked?={ data.Settings.DefaultUploadEnabled }
+						/>
+					</label>
+				</div>
+			</section>
+			<section class="card">
+				<div class="card-header">
+					<div>
+						<h2 class="card-title">Storage &amp; Download</h2>
+						<p class="card-subtitle">Volume <span class="code-pill">{ data.Disk.DataDir }</span></p>
+					</div>
+				</div>
+				<div class="stack">
+					if data.Disk.Available {
+						<div class="stat-grid">
+							<div class="stat-box">
+								<div class="stat-label">Jobs used</div>
+								<div class="stat-value tabular-nums">{ FormatBytes(data.Disk.JobsBytes) }</div>
+								<div class="field-hint tabular-nums">{ fmt.Sprintf("%d MP4 file(s)", data.Disk.LocalMP4Count) }</div>
+							</div>
+							<div class="stat-box">
+								<div class="stat-label">Free space</div>
+								<div class="stat-value tabular-nums">{ FormatBytes(data.Disk.FreeBytes) }</div>
+							</div>
+							<div class="stat-box">
+								<div class="stat-label">Capacity</div>
+								<div class="stat-value tabular-nums">{ FormatBytes(data.Disk.TotalBytes) }</div>
+							</div>
+						</div>
+						<div class="meter-track" aria-hidden="true">
+							<div class={ "meter-fill", diskMeterTone(data.Disk) } style={ fmt.Sprintf("width: %d%%;", diskUsedPercent(data.Disk)) }></div>
+						</div>
+						if data.Disk.BelowGuard {
+							<div class="alert alert-red" role="alert">
+								<div class="alert-title">Free disk space below minimum guard</div>
+								<div>
+									{ fmt.Sprintf("Free disk space (%s) is below your %d GB minimum guard. New downloads and remuxes will pause until space is freed.", FormatBytes(data.Disk.FreeBytes), data.Disk.MinGuardGB) }
+								</div>
+							</div>
+						}
+					} else {
+						<div class="alert alert-amber">
+							Disk telemetry unavailable: { data.Disk.ErrorMessage }
+						</div>
+					}
+					<div class="field-grid">
+						<div class="field">
+							<label for="mp4_retention_mode">MP4 retention</label>
+							<select id="mp4_retention_mode" name="mp4_retention_mode">
+								<option value="keep" selected?={ data.Settings.MP4RetentionMode == "keep" }>Keep until manually deleted</option>
+								<option value="after_upload" selected?={ data.Settings.MP4RetentionMode == "after_upload" }>Delete after YouTube upload</option>
+								<option value="days" selected?={ data.Settings.MP4RetentionMode == "days" }>Delete after N days</option>
+							</select>
+						</div>
+						<div class="field">
+							<label for="mp4_retention_days">Retention days</label>
+							<input
+								id="mp4_retention_days"
+								name="mp4_retention_days"
+								type="number"
+								min="1"
+								max="3650"
+								value={ fmt.Sprintf("%d", data.Settings.MP4RetentionDays) }
+							/>
+						</div>
+					</div>
+					<div class="field-grid">
+						<div class="field">
+							<label for="min_free_disk_gb">Min free disk guard (GB)</label>
+							<input
+								id="min_free_disk_gb"
+								name="min_free_disk_gb"
+								type="number"
+								min="0"
+								max="1000"
+								value={ fmt.Sprintf("%d", data.Settings.MinFreeDiskGB) }
+							/>
+						</div>
+						<div class="field">
+							<label for="download_concurrency">HLS workers (1–32)</label>
+							<input
+								id="download_concurrency"
+								name="download_concurrency"
+								type="number"
+								min="1"
+								max="32"
+								value={ fmt.Sprintf("%d", data.Settings.DownloadConcurrency) }
+							/>
+						</div>
+					</div>
+					<div class="field">
+						<label for="download_max_mbps">Download bandwidth cap (Mbps, 0 = unlimited)</label>
+						<input
+							id="download_max_mbps"
+							name="download_max_mbps"
+							type="number"
+							min="0"
+							max="10000"
+							value={ fmt.Sprintf("%d", data.Settings.DownloadMaxMbps) }
+						/>
+					</div>
+				</div>
+			</section>
+			<div class="actions-end">
+				<button class="btn btn-primary btn-full" type="submit">Save settings</button>
+			</div>
+		</form>
+		<section class="card">
+			<div class="card-header">
+				<div>
+					<h2 class="card-title">Account &amp; Recovery</h2>
+					<p class="card-subtitle">Signed in as <strong>{ data.User.Username }</strong></p>
+				</div>
+				if data.User.IsOwner {
+					<span class="chip chip-emerald">Owner</span>
+				}
+			</div>
+			<div class="stack">
+				<p class="card-subtitle">
+					To reset a password from the host shell, run:
+					<span class="code-pill">{ fmt.Sprintf("svila-export reset-password --username %s", data.User.Username) }</span>
+				</p>
+				<form method="post" action="/logout">
+					<button class="btn btn-secondary" type="submit">Sign out</button>
+				</form>
+			</div>
+		</section>
+	}
+}
+
+func svilaPasswordPlaceholder(hasSaved bool) string {
+	if hasSaved {
+		return "Saved (leave blank to keep)"
+	}
+	return "Enter Svila password"
+}
+
+func diskUsedPercent(d DiskUsage) int {
+	if !d.Available || d.TotalBytes == 0 || d.FreeBytes >= d.TotalBytes {
+		return 0
+	}
+	used := d.TotalBytes - d.FreeBytes
+	pct := int((used * 100) / d.TotalBytes)
+	if pct < 2 {
+		return 2
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func diskMeterTone(d DiskUsage) string {
+	pct := diskUsedPercent(d)
+	if d.BelowGuard || pct >= 92 {
+		return "is-red"
+	}
+	if pct >= 80 || (d.MinGuardGB > 0 && d.FreeBytes < (uint64(d.MinGuardGB)<<30)*2) {
+		return "is-amber"
+	}
+	return ""
+}
+
+func playlistOptionLabel(pl PlaylistOption) string {
+	if pl.Title == "" {
+		return pl.ID
+	}
+	if pl.PrivacyStatus != "" {
+		return fmt.Sprintf("%s (%s)", pl.Title, pl.PrivacyStatus)
+	}
+	return pl.Title
+}

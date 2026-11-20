@@ -1,0 +1,58 @@
+package views
+
+templ LoginPage(data LoginData) {
+	@Document("Sign in · Svila Export", false) {
+		<div class="auth-wrap">
+			<div class="card auth-card">
+				<div class="auth-brand">
+					<img src="/static/icons/icon.svg" alt="Svila Export" width="44" height="44"/>
+					<div>
+						<h1>Svila Export</h1>
+						<p>Sign in to manage match transfers</p>
+					</div>
+				</div>
+				if data.ErrorMsg != "" {
+					<div class={ "alert", templ.KV("alert-red", !data.RateLimited), templ.KV("alert-amber", data.RateLimited) } role="alert" style="margin-bottom: 14px;">
+						<div class="alert-title">
+							if data.RateLimited {
+								Too many attempts
+							} else {
+								Sign in failed
+							}
+						</div>
+						<div>{ data.ErrorMsg }</div>
+					</div>
+				}
+				<form class="stack" method="post" action="/login">
+					if data.Next != "" && data.Next != "/" {
+						<input type="hidden" name="next" value={ data.Next }/>
+					}
+					<div class="field">
+						<label for="username">Username</label>
+						<input
+							id="username"
+							name="username"
+							type="text"
+							autocomplete="username"
+							autocapitalize="none"
+							spellcheck="false"
+							required
+							value={ data.Username }
+						/>
+					</div>
+					<div class="field">
+						<label for="password">Password</label>
+						<input
+							id="password"
+							name="password"
+							type="password"
+							autocomplete="current-password"
+							required
+						/>
+					</div>
+					<button class="btn btn-primary btn-full" type="submit" style="margin-top: 2px;">Sign in</button>
+				</form>
+			</div>
+		</div>
+	}
+}

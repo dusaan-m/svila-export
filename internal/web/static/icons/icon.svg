@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#09090B"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" stroke="#27272A" stroke-width="4"/>
+
+  <!-- Geometric S ribbon with crisp architectural curves and slanted terminals -->
+  <path
+    d="M298 135H208C168.235 135 136 167.235 136 207C136 246.765 168.235 279 208 279H304C317.255 279 328 289.745 328 303C328 316.255 317.255 327 304 327H170L152 377H304C343.765 377 376 344.765 376 305C376 265.235 343.765 233 304 233H208C194.745 233 184 222.255 184 209C184 195.745 194.745 185 208 185H280L298 135Z"
+    fill="#FAFAFA"
+  />
+
+  <!-- Crisp electric-blue export slash terminal -->
+  <path
+    d="M316 135H364L346 185H298L316 135Z"
+    fill="#3B82F6"
+  />
+</svg>

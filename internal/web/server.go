@@ -1,0 +1,487 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/a-h/templ"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/dusaan-m/svila-export/internal/auth"
+	"github.com/dusaan-m/svila-export/internal/config"
+	"github.com/dusaan-m/svila-export/internal/crypto"
+	"github.com/dusaan-m/svila-export/internal/db"
+	"github.com/dusaan-m/svila-export/internal/jobs"
+	"github.com/dusaan-m/svila-export/internal/sse"
+	"github.com/dusaan-m/svila-export/internal/svila"
+	"github.com/dusaan-m/svila-export/internal/web/views"
+)
+
+type Dependencies struct {
+	Config   *config.Config
+	Store    *db.Store
+	Sealer   *crypto.Sealer
+	Proxy    *auth.ProxyConfig
+	Sessions *auth.Manager
+	Limiter  *auth.LoginLimiter
+	Jobs     *jobs.Manager
+	Library  svila.LibraryProvider
+	SSE      *sse.Hub
+	Logger   *slog.Logger
+	Now      func() time.Time
+}
+
+type Server struct {
+	cfg           *config.Config
+	store         *db.Store
+	sealer        *crypto.Sealer
+	proxy         *auth.ProxyConfig
+	sessions      *auth.Manager
+	limiter       *auth.LoginLimiter
+	jobs          *jobs.Manager
+	library       svila.LibraryProvider
+	sse           *sse.Hub
+	logger        *slog.Logger
+	now           func() time.Time
+	router        chi.Router
+	staticHandler http.Handler
+	dummyHash     string
+}
+
+func NewServer(deps Dependencies) (*Server, error) {
+	if deps.Config == nil ||
+		deps.Store == nil ||
+		deps.Sealer == nil ||
+		deps.Proxy == nil ||
+		deps.Sessions == nil ||
+		deps.Limiter == nil ||
+		deps.Jobs == nil ||
+		deps.SSE == nil ||
+		deps.Logger == nil {
+		return nil, errors.New("missing required web server dependencies")
+	}
+
+	dummyHash, err := crypto.HashPassword("svila-dummy-timing-guard")
+	if err != nil {
+		return nil, err
+	}
+
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	subFS, err := fs.Sub(StaticFS, "static")
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Server{
+		cfg:           deps.Config,
+		store:         deps.Store,
+		sealer:        deps.Sealer,
+		proxy:         deps.Proxy,
+		sessions:      deps.Sessions,
+		limiter:       deps.Limiter,
+		jobs:          deps.Jobs,
+		library:       deps.Library,
+		sse:           deps.SSE,
+		logger:        deps.Logger,
+		now:           nowFn,
+		staticHandler: http.StripPrefix("/static/", http.FileServer(http.FS(subFS))),
+		dummyHash:     dummyHash,
+	}
+	s.router = s.routes()
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.router.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() chi.Router {
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(s.securityHeaders)
+	r.Use(s.requestLogger)
+	r.Use(auth.RequireSameOrigin)
+
+	// Public operational & PWA install assets
+	r.Get("/healthz", s.handleHealthz)
+	r.Get("/manifest.json", s.serveEmbeddedFile("static/manifest.json", "application/manifest+json; charset=utf-8", "no-cache"))
+	r.Get("/sw.js", s.handleServiceWorker)
+	r.Get("/static/*", s.handleStatic)
+
+	// Public login routes
+	r.Get("/login", s.handleLoginGet)
+	r.Post("/login", s.handleLoginPost)
+
+	// Authenticated routes
+	r.Group(func(authed chi.Router) {
+		authed.Use(s.sessions.RequireAuth)
+
+		authed.Get("/settings", s.handleSettingsGet)
+		authed.Post("/settings", s.handleSettingsPost)
+		authed.Post("/logout", s.handleLogout)
+
+	})
+
+	return r
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		s.logger.Info("http_request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", ww.Status(),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"client_ip", s.proxy.ClientIP(r),
+		)
+	})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ping(r.Context()); err != nil {
+		http.Error(w, "db unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
+}
+
+func (s *Server) serveEmbeddedFile(embeddedPath, contentType, cacheControl string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := fs.ReadFile(StaticFS, embeddedPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		if cacheControl != "" {
+			w.Header().Set("Cache-Control", cacheControl)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {
+	data, err := fs.ReadFile(StaticFS, "static/sw.js")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	body := strings.ReplaceAll(string(data), "__ASSET_VERSION__", staticAssetVersion)
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Service-Worker-Allowed", "/")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(body))
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	relPath := strings.TrimPrefix(chi.URLParam(r, "*"), "/")
+	if relPath == "" || strings.HasSuffix(relPath, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	info, err := fs.Stat(StaticFS, "static/"+relPath)
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
+	if r.URL.Query().Get("v") != "" {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	s.staticHandler.ServeHTTP(w, r)
+}
+
+func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
+	next := auth.SanitizeNextURL(r.URL.Query().Get("next"))
+	if user, err := s.sessions.AuthenticateRequest(r); err == nil && user != nil {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	s.renderTempl(w, r, http.StatusOK, views.LoginPage(views.LoginData{
+		Next: next,
+	}))
+}
+
+func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	clientIP := s.proxy.ClientIP(r)
+	allowed, wait := s.limiter.Allow(clientIP)
+	if !allowed {
+		retryAfter := int(math.Ceil(wait.Seconds()))
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		s.renderTempl(w, r, http.StatusTooManyRequests, views.LoginPage(views.LoginData{
+			ErrorMsg:    "Too many login attempts. Please wait a moment and try again.",
+			RateLimited: true,
+		}))
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	if err := r.ParseForm(); err != nil {
+		s.renderTempl(w, r, http.StatusBadRequest, views.LoginPage(views.LoginData{
+			ErrorMsg: "Invalid form submission.",
+		}))
+		return
+	}
+
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password")
+	next := auth.SanitizeNextURL(r.FormValue("next"))
+
+	user, err := s.store.GetUserByUsername(r.Context(), username)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			_, _ = crypto.VerifyPassword(password, s.dummyHash)
+			s.renderTempl(w, r, http.StatusUnauthorized, views.LoginPage(views.LoginData{
+				Username: username,
+				Next:     next,
+				ErrorMsg: "Invalid username or password.",
+			}))
+			return
+		}
+		s.logger.Error("lookup user failed", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	ok, err := crypto.VerifyPassword(password, user.PasswordHash)
+	if err != nil || !ok {
+		s.renderTempl(w, r, http.StatusUnauthorized, views.LoginPage(views.LoginData{
+			Username: username,
+			Next:     next,
+			ErrorMsg: "Invalid username or password.",
+		}))
+		return
+	}
+
+	if err := s.sessions.CreateSession(r.Context(), w, r, user.ID); err != nil {
+		s.logger.Error("create session failed", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if err := s.sessions.DestroySession(r.Context(), w, r); err != nil {
+		s.logger.Error("destroy session failed", "err", err)
+	}
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	settings, err := s.store.GetUserSettings(r.Context(), user.ID)
+	if err != nil {
+		s.logger.Error("load user settings failed", "err", err)
+		http.Error(w, "failed to load settings", http.StatusInternalServerError)
+		return
+	}
+	s.renderSettings(w, r, http.StatusOK, user, settings, r.URL.Query().Get("saved") == "1", "", "", "")
+}
+
+func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	settings, err := s.store.GetUserSettings(r.Context(), user.ID)
+	if err != nil {
+		s.logger.Error("load user settings failed", "err", err)
+		http.Error(w, "failed to load settings", http.StatusInternalServerError)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := r.ParseForm(); err != nil {
+		s.renderSettings(w, r, http.StatusBadRequest, user, settings, false, "Invalid settings submission.", "", "")
+		return
+	}
+
+	_, validationErr, encErr := s.applySettingsForm(r, settings)
+	if validationErr != "" {
+		s.renderSettings(w, r, http.StatusBadRequest, user, settings, false, validationErr, "", "")
+		return
+	}
+	if encErr != nil {
+		s.logger.Error("encrypt svila password failed", "err", encErr)
+		http.Error(w, "failed to encrypt password", http.StatusInternalServerError)
+		return
+	}
+
+	if err := s.store.UpdateUserSettings(r.Context(), settings); err != nil {
+		s.logger.Error("update user settings failed", "err", err)
+		http.Error(w, "failed to save settings", http.StatusInternalServerError)
+		return
+	}
+
+	http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
+}
+
+func (s *Server) applySettingsForm(r *http.Request, settings *db.UserSettings) (svilaChanged bool, validationErr string, internalErr error) {
+	titleTpl := strings.TrimSpace(r.FormValue("default_title_template"))
+	if titleTpl == "" {
+		return false, "Default title template cannot be empty.", nil
+	}
+	defaultDesc := r.FormValue("default_description")
+	privacy := r.FormValue("default_privacy")
+	switch privacy {
+	case "private", "unlisted", "public":
+	default:
+		return false, "Invalid default privacy option.", nil
+	}
+
+	pushMode := r.FormValue("push_youtube_mode")
+	switch pushMode {
+	case "playable", "hd_ready", "both":
+	default:
+		return false, "Invalid YouTube push alert option.", nil
+	}
+
+	retMode := r.FormValue("mp4_retention_mode")
+	switch retMode {
+	case "keep", "after_upload", "days":
+	default:
+		return false, "Invalid MP4 retention mode.", nil
+	}
+
+	retDays, err := parseIntInRange(r.FormValue("mp4_retention_days"), 1, 3650)
+	if err != nil {
+		return false, "Retention days must be between 1 and 3650.", nil
+	}
+
+	minDiskGB, err := parseIntInRange(r.FormValue("min_free_disk_gb"), 0, 1000)
+	if err != nil {
+		return false, "Minimum free disk guard must be between 0 and 1000 GB.", nil
+	}
+
+	concurrency, err := parseIntInRange(r.FormValue("download_concurrency"), 1, 32)
+	if err != nil {
+		return false, "HLS workers must be between 1 and 32.", nil
+	}
+
+	maxMbps, err := parseIntInRange(r.FormValue("download_max_mbps"), 0, 10000)
+	if err != nil {
+		return false, "Bandwidth cap must be between 0 and 10000 Mbps.", nil
+	}
+
+	newSvilaEmail := strings.TrimSpace(r.FormValue("svila_email"))
+	clearSvilaPass := r.FormValue("clear_svila_password") == "1"
+	newSvilaPass := r.FormValue("svila_password")
+
+	var svilaPassEnc []byte
+	keepExistingPass := !clearSvilaPass && newSvilaPass == ""
+	if !clearSvilaPass && newSvilaPass != "" {
+		enc, encErr := s.sealer.EncryptString(newSvilaPass)
+		if encErr != nil {
+			return false, "", encErr
+		}
+		svilaPassEnc = enc
+	}
+
+	svilaChanged = newSvilaEmail != settings.SvilaEmail || clearSvilaPass || newSvilaPass != ""
+	settings.SvilaEmail = newSvilaEmail
+	if !keepExistingPass {
+		settings.SvilaPasswordEnc = svilaPassEnc
+	}
+	settings.DefaultTitleTemplate = titleTpl
+	settings.DefaultDescription = defaultDesc
+	settings.DefaultPrivacy = privacy
+	if r.PostForm.Has("default_playlist_id") {
+		settings.DefaultPlaylistID = strings.TrimSpace(r.FormValue("default_playlist_id"))
+	}
+	settings.DefaultUploadEnabled = r.FormValue("default_upload_enabled") == "1"
+	settings.YouTubeTestingModeWarn = r.FormValue("youtube_testing_mode_warn") == "1"
+	settings.PushYouTubeMode = pushMode
+	settings.MP4RetentionMode = retMode
+	settings.MP4RetentionDays = retDays
+	settings.MinFreeDiskGB = minDiskGB
+	settings.DownloadConcurrency = concurrency
+	settings.DownloadMaxMbps = maxMbps
+	return svilaChanged, "", nil
+}
+
+func (s *Server) renderSettings(
+	w http.ResponseWriter,
+	r *http.Request,
+	status int,
+	user *db.User,
+	settings *db.UserSettings,
+	saved bool,
+	errMsg string,
+	ytFlashTone string,
+	ytFlashMsg string,
+) {
+	du := jobs.MeasureDiskUsage(s.cfg.DataDir, s.cfg.JobsDir())
+	belowGuard := du.Available && settings.MinFreeDiskGB > 0 && du.FreeBytes < (uint64(settings.MinFreeDiskGB)<<30)
+	disk := views.DiskUsage{
+		Available:     du.Available,
+		DataDir:       du.DataDir,
+		JobsBytes:     du.JobsBytes,
+		FreeBytes:     du.FreeBytes,
+		TotalBytes:    du.TotalBytes,
+		LocalMP4Count: du.LocalMP4Count,
+		MinGuardGB:    settings.MinFreeDiskGB,
+		BelowGuard:    belowGuard,
+		ErrorMessage:  du.ErrorMessage,
+	}
+	s.renderTempl(w, r, status, views.SettingsPage(views.SettingsData{
+		Meta:         s.buildPageMeta("Settings", "settings", user, settings),
+		User:         *user,
+		Settings:     *settings,
+		HasSvilaPass: len(settings.SvilaPasswordEnc) > 0,
+		Disk:         disk,
+		SavedBanner:  saved,
+		ErrorMsg:     errMsg,
+	}))
+}
+
+func (s *Server) renderTempl(w http.ResponseWriter, r *http.Request, status int, component templ.Component) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := component.Render(r.Context(), w); err != nil && !errors.Is(err, context.Canceled) {
+		s.logger.Error("render template failed", "err", err)
+	}
+}
+
+func parseIntInRange(raw string, minVal, maxVal int) (int, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < minVal || v > maxVal {
+		return 0, errors.New("out of range")
+	}
+	return v, nil
+}
+
+func (s *Server) buildPageMeta(title, activeTab string, user *db.User, _ *db.UserSettings) views.PageMeta {
+	return views.PageMeta{Title: title, ActiveTab: activeTab, Username: user.Username}
+}

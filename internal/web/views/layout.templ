@@ -1,0 +1,87 @@
+package views
+
+import "fmt"
+
+templ TitlePlaceholderHint() {
+	<span class="field-hint">
+		Placeholders: <span class="code-pill">{ "{dd}" }</span> <span class="code-pill">{ "{mm}" }</span> <span class="code-pill">{ "{yyyy}" }</span> <span class="code-pill">{ "{HH}" }</span> <span class="code-pill">{ "{MM}" }</span> <span class="code-pill">{ "{club}" }</span> <span class="code-pill">{ "{court}" }</span>
+	</span>
+}
+
+templ PlaylistSelectOptions(playlists []PlaylistOption, selectedID, noneLabel, fallbackFormat string) {
+	<option value="" selected?={ selectedID == "" }>{ noneLabel }</option>
+	for _, pl := range playlists {
+		<option value={ pl.ID } selected?={ selectedID == pl.ID }>{ playlistOptionLabel(pl) }</option>
+	}
+	if selectedID != "" && !HasPlaylistOption(playlists, selectedID) {
+		<option value={ selectedID } selected>{ fmt.Sprintf(fallbackFormat, selectedID) }</option>
+	}
+}
+
+templ Document(title string, includeAppScripts bool) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+			<meta name="theme-color" media="(prefers-color-scheme: light)" content="#FAFAFA"/>
+			<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090B"/>
+			<meta name="apple-mobile-web-app-capable" content="yes"/>
+			<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+			<title>{ title }</title>
+			<link rel="manifest" href="/manifest.json"/>
+			<link rel="icon" type="image/svg+xml" href="/static/icons/favicon.svg"/>
+			<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png"/>
+			<link rel="stylesheet" href={ assetURL("/static/app.css") }/>
+			if includeAppScripts {
+				<script src="/static/vendor/htmx.min.js" defer></script>
+				<script src="/static/vendor/sse.min.js" defer></script>
+				<script src={ assetURL("/static/app.js") } defer></script>
+			}
+		</head>
+		<body>
+			{ children... }
+		</body>
+	</html>
+}
+
+templ AppShell(meta PageMeta) {
+	@Document(meta.Title + " · Svila Export", true) {
+		<header class="topbar">
+			<div class="topbar-inner">
+				<div class="topbar-left">
+					<a class="brand" href="/">
+						<img class="brand-mark" src="/static/icons/favicon.svg" alt="" width="26" height="26"/>
+						<span>Svila Export</span>
+					</a>
+					<nav class="nav-tabs" aria-label="Primary navigation">
+						<a
+							href="/"
+							class={ "nav-tab", templ.KV("is-active", meta.ActiveTab == "transfers") }
+						>Transfers</a>
+						<a
+							href="/library"
+							class={ "nav-tab", templ.KV("is-active", meta.ActiveTab == "library") }
+						>Library</a>
+						<a
+							href="/settings"
+							class={ "nav-tab", templ.KV("is-active", meta.ActiveTab == "settings") }
+						>Settings</a>
+					</nav>
+				</div>
+				<div class="topbar-right">
+					<form method="post" action="/logout">
+						<button class="btn btn-ghost btn-compact" type="submit">Sign out</button>
+					</form>
+				</div>
+			</div>
+		</header>
+		<main class="container main-content">
+			{ children... }
+			<footer class="footer-bar">
+				<span>Signed in as <strong>{ meta.Username }</strong></span>
+				<span>Svila Export</span>
+			</footer>
+		</main>
+	}
+}

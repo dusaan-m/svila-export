@@ -20,6 +20,8 @@ require (
 )
 
 require (
+	github.com/a-h/templ v0.3.1118
+	github.com/go-chi/chi/v5 v5.5.0
 	github.com/google/uuid v1.6.0
 	github.com/pressly/goose/v3 v3.30.2
 	golang.org/x/sys v0.50.0 // indirect
