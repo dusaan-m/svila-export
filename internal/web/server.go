@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,8 @@ import (
 	"github.com/dusaan-m/svila-export/internal/svila"
 	"github.com/dusaan-m/svila-export/internal/web/views"
 )
+
+var shareURLPattern = regexp.MustCompile(`https?://[^\s<>"']+`)
 
 type Dependencies struct {
 	Config   *config.Config
@@ -99,6 +102,8 @@ func NewServer(deps Dependencies) (*Server, error) {
 		staticHandler: http.StripPrefix("/static/", http.FileServer(http.FS(subFS))),
 		dummyHash:     dummyHash,
 	}
+
+	s.jobs.SetEventHandler(s.handleJobEvent)
 	s.router = s.routes()
 	return s, nil
 }
@@ -128,9 +133,28 @@ func (s *Server) routes() chi.Router {
 	r.Group(func(authed chi.Router) {
 		authed.Use(s.sessions.RequireAuth)
 
+		authed.Get("/", s.handleDashboard)
 		authed.Get("/settings", s.handleSettingsGet)
 		authed.Post("/settings", s.handleSettingsPost)
 		authed.Post("/logout", s.handleLogout)
+
+		authed.Get("/api/events", s.handleEvents)
+		authed.Get("/partials/jobs", s.handleJobsPartial)
+		authed.Get("/partials/jobs/{id}", s.handleJobCardPartial)
+
+		authed.Get("/api/jobs", s.handleListJobs)
+		authed.Post("/api/jobs", s.handleCreateJob)
+		authed.Get("/api/jobs/{id}", s.handleGetJob)
+		authed.Patch("/api/jobs/{id}", s.handleEditJob)
+		authed.Post("/api/jobs/{id}/cancel", s.handleCancelJob)
+		authed.Post("/api/jobs/{id}/retry", s.handleRetryJob)
+		authed.Post("/api/jobs/{id}/skip-missing", s.handleSkipMissing)
+		authed.Post("/api/jobs/{id}/upload", s.handleQueueUpload)
+		authed.Delete("/api/jobs/{id}/mp4", s.handleDeleteJobMP4)
+		authed.Post("/api/jobs/{id}/delete-mp4", s.handleDeleteJobMP4)
+		authed.Delete("/api/jobs/{id}", s.handleDeleteJob)
+		authed.Get("/api/jobs/{id}/video", s.handleJobVideo)
+		authed.Head("/api/jobs/{id}/video", s.handleJobVideo)
 
 	})
 
@@ -300,6 +324,37 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("destroy session failed", "err", err)
 	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	settings, err := s.store.GetUserSettings(r.Context(), user.ID)
+	if err != nil {
+		s.logger.Error("load user settings failed", "err", err)
+		http.Error(w, "failed to load settings", http.StatusInternalServerError)
+		return
+	}
+
+	jobsList, err := s.store.ListJobsByUser(r.Context(), user.ID, 100)
+	if err != nil {
+		s.logger.Error("list jobs failed", "err", err)
+		http.Error(w, "failed to load jobs", http.StatusInternalServerError)
+		return
+	}
+
+	playlists, plErr := s.loadPlaylistOptions(r.Context(), user.ID, settings, true)
+	active, history := partitionJobViewModels(jobsList, playlists)
+	initialURL := extractShareURL(r.URL.Query().Get("url"), r.URL.Query().Get("text"))
+
+	s.renderTempl(w, r, http.StatusOK, views.DashboardPage(views.DashboardData{
+		Meta:          s.buildPageMeta("Transfers", "transfers", user, settings),
+		InitialURL:    initialURL,
+		Settings:      *settings,
+		Playlists:     playlists,
+		PlaylistError: plErr,
+		ActiveJobs:    active,
+		HistoryJobs:   history,
+	}))
 }
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
@@ -474,6 +529,19 @@ func (s *Server) renderTempl(w http.ResponseWriter, r *http.Request, status int,
 	}
 }
 
+func extractShareURL(rawURL, rawText string) string {
+	for _, candidate := range []string{rawURL, rawText} {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		if match := shareURLPattern.FindString(trimmed); match != "" {
+			return strings.TrimRight(match, ".,);]!?")
+		}
+	}
+	return ""
+}
+
 func parseIntInRange(raw string, minVal, maxVal int) (int, error) {
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || v < minVal || v > maxVal {
@@ -484,4 +552,8 @@ func parseIntInRange(raw string, minVal, maxVal int) (int, error) {
 
 func (s *Server) buildPageMeta(title, activeTab string, user *db.User, _ *db.UserSettings) views.PageMeta {
 	return views.PageMeta{Title: title, ActiveTab: activeTab, Username: user.Username}
+}
+
+func (s *Server) loadPlaylistOptions(_ context.Context, _ string, _ *db.UserSettings, _ bool) ([]views.PlaylistOption, string) {
+	return nil, ""
 }

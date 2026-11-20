@@ -116,5 +116,142 @@
       }
     }
   });
+  // Mobile SSE Watchdog & safe swap guard (protects active <video> playback and focused edit forms).
+  const liveRoot = document.getElementById("transfers-live");
+  if (!liveRoot) return;
 
+  let lastSSEActivity = Date.now();
+  let activeSource = null;
+  let pendingSync = false;
+  let syncInFlight = false;
+  const boundSources = new WeakSet();
+
+  const markActivity = () => {
+    lastSSEActivity = Date.now();
+  };
+
+  const hasProtectedInteraction = (scope) => {
+    if (!scope || typeof scope.querySelector !== "function") return false;
+    const wraps = scope.querySelectorAll(".video-preview-wrap");
+    for (const w of wraps) {
+      if (!w.hidden) {
+        return true;
+      }
+    }
+    const videos = scope.querySelectorAll("video");
+    for (const v of videos) {
+      if (!v.paused && !v.ended) {
+        return true;
+      }
+    }
+    const activeEl = document.activeElement;
+    if (activeEl && scope.contains(activeEl) && activeEl.closest(".job-drawer form")) {
+      if (activeEl.matches("input, textarea, select")) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const syncJobs = () => {
+    if (typeof window.htmx === "undefined") return;
+    if (hasProtectedInteraction(liveRoot)) {
+      pendingSync = true;
+      return;
+    }
+    if (syncInFlight) return;
+    pendingSync = false;
+    syncInFlight = true;
+    Promise.resolve(
+      window.htmx.ajax("GET", "/partials/jobs", {
+        target: "#transfers-live",
+        swap: "none",
+      })
+    ).finally(() => {
+      syncInFlight = false;
+    });
+  };
+
+  const reconnectSSE = () => {
+    if (typeof window.htmx === "undefined") return;
+    window.htmx.trigger(liveRoot, "htmx:beforeCleanupElement");
+    liveRoot.setAttribute("sse-connect", "/api/events?t=" + Date.now());
+    window.htmx.process(liveRoot);
+  };
+
+  liveRoot.addEventListener("htmx:sseOpen", (event) => {
+    markActivity();
+    const src = event.detail && event.detail.source;
+    if (src) {
+      activeSource = src;
+      if (!boundSources.has(src)) {
+        boundSources.add(src);
+        src.addEventListener("ping", markActivity);
+      }
+    }
+  });
+
+  liveRoot.addEventListener("htmx:sseMessage", () => {
+    markActivity();
+    clearStaleTransferFeedback();
+  });
+
+  liveRoot.addEventListener("htmx:sseError", (event) => {
+    const src = event.detail && event.detail.source;
+    if (src) activeSource = src;
+  });
+
+  liveRoot.addEventListener("htmx:sseBeforeMessage", (event) => {
+    markActivity();
+    const target = event.target;
+    if (hasProtectedInteraction(target)) {
+      event.preventDefault();
+      pendingSync = true;
+    }
+  });
+
+  const flushPendingIfIdle = () => {
+    if (!pendingSync) return;
+    if (!hasProtectedInteraction(liveRoot)) {
+      syncJobs();
+    }
+  };
+
+  document.addEventListener("videoPreviewClosed", flushPendingIfIdle);
+  liveRoot.addEventListener("ended", flushPendingIfIdle, true);
+  liveRoot.addEventListener("focusout", () => {
+    window.setTimeout(flushPendingIfIdle, 80);
+  }, true);
+
+  const isSSEStale = (maxAgeMs) =>
+    Date.now() - lastSSEActivity > maxAgeMs || (activeSource && activeSource.readyState === EventSource.CLOSED);
+
+  window.setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    if (isSSEStale(45000)) {
+      reconnectSSE();
+      syncJobs();
+    }
+  }, 10000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      syncJobs();
+      if (isSSEStale(25000)) {
+        reconnectSSE();
+      }
+    }
+  });
+
+  window.addEventListener("online", () => {
+    syncJobs();
+    reconnectSSE();
+  });
+
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      syncJobs();
+      reconnectSSE();
+    }
+  });
 })();

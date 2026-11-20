@@ -1,16 +1,22 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dusaan-m/svila-export/internal/auth"
 	"github.com/dusaan-m/svila-export/internal/config"
@@ -241,7 +247,7 @@ func TestPublicRoutesAndAuthEnforcement(t *testing.T) {
 		})
 	}
 
-	for _, protectedPath := range []string{"/settings"} {
+	for _, protectedPath := range []string{"/", "/settings"} {
 		t.Run("unauthed_redirect_"+protectedPath, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, protectedPath, nil)
 			rec := httptest.NewRecorder()
@@ -262,6 +268,14 @@ func TestPublicRoutesAndAuthEnforcement(t *testing.T) {
 		}
 	})
 
+	t.Run("unauthed_api_gets_401_json", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/jobs", nil)
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"unauthorized"`) {
+			t.Fatalf("expected 401 JSON, got %d %q", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 func TestLoginRateLimitAndProxySpoofingProtection(t *testing.T) {
@@ -316,9 +330,22 @@ func TestLoginRateLimitAndProxySpoofingProtection(t *testing.T) {
 	}
 }
 
-func TestSettingsBasic(t *testing.T) {
+func TestAuthenticatedFlowsShareTargetSettingsAndLogout(t *testing.T) {
 	env := newTestEnv(t)
 	cookie := env.loginCookie(t, "owner", "correct-padel-password")
+
+	t.Run("share_target_prefills_dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/?text="+url.QueryEscape("Check match https://app.svila.ai/video/abc123"), nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "https://app.svila.ai/video/abc123") {
+			t.Fatalf("expected shared URL pre-filled in dashboard HTML")
+		}
+	})
 
 	t.Run("invalid_settings_does_not_save_or_show_password_saved", func(t *testing.T) {
 		form := url.Values{
@@ -424,4 +451,640 @@ func TestSettingsBasic(t *testing.T) {
 		}
 	})
 
+	t.Run("api_jobs_create_validation_htmx_and_json", func(t *testing.T) {
+		badReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader("url=https%3A%2F%2Fapp.svila.ai%2Fv%2F1"))
+		badReq.AddCookie(cookie)
+		badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		badReq.Header.Set("HX-Request", "true")
+		badRec := httptest.NewRecorder()
+		env.server.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), "Could not start transfer") {
+			t.Fatalf("expected 400 HTMX alert on invalid URL, got %d %q", badRec.Code, badRec.Body.String())
+		}
+
+		apiReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(`{"url":"https://app.svila.ai/videos/webcreate1","downloadOnly":true}`))
+		apiReq.AddCookie(cookie)
+		apiReq.Header.Set("Content-Type", "application/json")
+		apiRec := httptest.NewRecorder()
+		env.server.ServeHTTP(apiRec, apiReq)
+		if apiRec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 JSON, got %d (%s)", apiRec.Code, apiRec.Body.String())
+		}
+		var created map[string]any
+		if err := json.Unmarshal(apiRec.Body.Bytes(), &created); err != nil || created["svilaVideoId"] != "webcreate1" {
+			t.Fatalf("unexpected JSON created body: %q err=%v", apiRec.Body.String(), err)
+		}
+	})
+
+	t.Run("logout_revokes_session", func(t *testing.T) {
+		logoutReq := httptest.NewRequest(http.MethodPost, "/logout", nil)
+		logoutReq.AddCookie(cookie)
+		logoutRec := httptest.NewRecorder()
+		env.server.ServeHTTP(logoutRec, logoutReq)
+		if logoutRec.Code != http.StatusSeeOther || logoutRec.Header().Get("Location") != "/login" {
+			t.Fatalf("expected redirect to /login on logout, got %d", logoutRec.Code)
+		}
+
+		afterReq := httptest.NewRequest(http.MethodGet, "/", nil)
+		afterReq.AddCookie(cookie)
+		afterRec := httptest.NewRecorder()
+		env.server.ServeHTTP(afterRec, afterReq)
+		if afterRec.Code != http.StatusSeeOther || afterRec.Header().Get("Location") != "/login" {
+			t.Fatalf("expected redirect to /login after session destroyed, got %d", afterRec.Code)
+		}
+	})
+}
+
+func TestJobDuplicatesEditsAndActions(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnvWith(t, testEnvOptions{
+		configureMgr: func(mc *jobs.ManagerConfig) {
+			mc.Resolver = &testResolverStub{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+				return &svila.ResolvedVideo{
+					VideoID:      "webpipe001",
+					CanonicalURL: inputURL,
+					PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-20/w/modified_playlist.m3u8",
+					MatchDate:    "2026-11-20",
+				}, nil
+			}}
+			mc.Downloader = &testDownloaderStub{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+				_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
+				_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640)
+				_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "000000.ts"), []byte("ts"), 0o640)
+				return &hls.DownloadResult{DurationSeconds: 10, SegmentCount: 1}, nil
+			}}
+			mc.Remuxer = &testRemuxerStub{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+				_ = os.WriteFile(opts.OutputPath, []byte("0123456789abcdefMP4DATA"), 0o640)
+				_ = os.RemoveAll(opts.CleanupSegmentsDir)
+				return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 23, SegmentsDeleted: true}, nil
+			}}
+		},
+	})
+
+	// Seed second user for cross-user isolation checks.
+	otherHash, _ := crypto.HashPassword("other-pw")
+	otherUser, err := env.store.CreateUser(ctx, "other", otherHash, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCookie := env.loginCookie(t, otherUser.Username, "other-pw")
+	cookie := env.loginCookie(t, "owner", "correct-padel-password")
+
+	// 1. HTMX create job -> 201 + HX-Trigger-After-Swap: transferCreated + OOB sections.
+	form := url.Values{
+		"options_present": {"1"},
+		"url":             {"https://app.svila.ai/videos/webact0001"},
+		"title":           {"Queued Match"},
+		"privacy_status":  {"private"},
+		"download_only":   {"1"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(form.Encode()))
+	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
+	rec := httptest.NewRecorder()
+	env.server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || rec.Header().Get("HX-Trigger-After-Swap") != "transferCreated" {
+		t.Fatalf("expected 201 + HX-Trigger-After-Swap=transferCreated, got %d trigger=%q body=%s",
+			rec.Code, rec.Header().Get("HX-Trigger-After-Swap"), rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Queued Match") {
+		t.Fatal("expected OOB active section to include newly created job")
+	}
+
+	// List jobs API to grab created ID.
+	listReq := httptest.NewRequest(http.MethodGet, "/api/jobs", nil)
+	listReq.AddCookie(cookie)
+	listRec := httptest.NewRecorder()
+	env.server.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs status = %d", listRec.Code)
+	}
+	var listBody struct {
+		Jobs []map[string]any `json:"jobs"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil || len(listBody.Jobs) != 1 {
+		t.Fatalf("unexpected /api/jobs response: %s", listRec.Body.String())
+	}
+	jobID, _ := listBody.Jobs[0]["id"].(string)
+
+	// 2. Active duplicate check returns 409 even when force=1.
+	dupForm := url.Values{
+		"url":   {"https://app.svila.ai/videos/webact0001"},
+		"force": {"1"},
+	}
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(dupForm.Encode()))
+	dupReq.AddCookie(cookie)
+	dupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	dupReq.Header.Set("HX-Request", "true")
+	dupRec := httptest.NewRecorder()
+	env.server.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusConflict || !strings.Contains(dupRec.Body.String(), "Transfer already in progress") {
+		t.Fatalf("expected 409 active conflict warning, got %d %q", dupRec.Code, dupRec.Body.String())
+	}
+
+	// 3. Inline edit allowed while queued; cross-user edit returns 404.
+	editForm := url.Values{
+		"title":              {"Updated Match Title"},
+		"description":        {"Court 2"},
+		"privacy_status":     {"unlisted"},
+		"target_playlist_id": {"PL99"},
+	}
+	editReq := httptest.NewRequest(http.MethodPatch, "/api/jobs/"+jobID, strings.NewReader(editForm.Encode()))
+	editReq.AddCookie(cookie)
+	editReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	editReq.Header.Set("HX-Request", "true")
+	editRec := httptest.NewRecorder()
+	env.server.ServeHTTP(editRec, editReq)
+	if editRec.Code != http.StatusOK || !strings.Contains(editRec.Body.String(), "Updated Match Title") {
+		t.Fatalf("expected 200 updated job card, got %d %q", editRec.Code, editRec.Body.String())
+	}
+
+	crossEditReq := httptest.NewRequest(http.MethodPatch, "/api/jobs/"+jobID, strings.NewReader(editForm.Encode()))
+	crossEditReq.AddCookie(otherCookie)
+	crossEditReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossEditRec := httptest.NewRecorder()
+	env.server.ServeHTTP(crossEditRec, crossEditReq)
+	if crossEditRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on cross-user edit, got %d", crossEditRec.Code)
+	}
+
+	// 4. Cancel queued job via HTTP POST /api/jobs/{id}/cancel.
+	cancelReq := httptest.NewRequest(http.MethodPost, "/api/jobs/"+jobID+"/cancel", nil)
+	cancelReq.AddCookie(cookie)
+	cancelRec := httptest.NewRecorder()
+	env.server.ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusOK || !strings.Contains(cancelRec.Body.String(), `"cancelled"`) {
+		t.Fatalf("expected cancelled JSON, got %d %s", cancelRec.Code, cancelRec.Body.String())
+	}
+
+	// 5. Simulate a failed job with missing segment and partial TS file -> test skip-missing endpoint.
+	failedJob, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        env.owner.ID,
+		SourceURL:     "https://app.svila.ai/videos/skipweb001",
+		SvilaVideoID:  "skipweb001",
+		Title:         "Skip Match",
+		PrivacyStatus: "private",
+		UploadEnabled: false,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedDir, _ := jobs.SafeJobDir(env.cfg.JobsDir(), failedJob.ID)
+	_ = os.MkdirAll(filepath.Join(failedDir, "segments"), 0o750)
+	_ = os.WriteFile(filepath.Join(failedDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXTINF:1,\nsegments/000001.ts\n#EXT-X-ENDLIST\n"), 0o640)
+	_ = os.WriteFile(filepath.Join(failedDir, "segments", "000000.ts"), []byte("valid-ts"), 0o640)
+	if _, err := env.store.UpdateJobMissingSegments(ctx, failedJob.ID, `[{"index":1,"filename":"000001.ts","url":"x"}]`, db.ArtifactStateAvailable, "1 missing", "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	skipReq := httptest.NewRequest(http.MethodPost, "/api/jobs/"+failedJob.ID+"/skip-missing", nil)
+	skipReq.AddCookie(cookie)
+	skipRec := httptest.NewRecorder()
+	env.server.ServeHTTP(skipRec, skipReq)
+	if skipRec.Code != http.StatusOK || !strings.Contains(skipRec.Body.String(), `"queued"`) {
+		t.Fatalf("expected 200 queued after skip-missing, got %d %s", skipRec.Code, skipRec.Body.String())
+	}
+
+	// 6. Simulate completed download-only job -> soft duplicate warning + force=1 + QueueUpload + edit blocked in completed.
+	doneJob, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        env.owner.ID,
+		SourceURL:     "https://app.svila.ai/videos/doneweb001",
+		SvilaVideoID:  "doneweb001",
+		Title:         "Done Match",
+		PrivacyStatus: "private",
+		UploadEnabled: false,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneDir, _ := jobs.SafeJobDir(env.cfg.JobsDir(), doneJob.ID)
+	_ = os.MkdirAll(doneDir, 0o750)
+	_ = os.WriteFile(filepath.Join(doneDir, "match.mp4"), []byte("mp4content"), 0o640)
+	if _, err := env.store.UpdateJobAssemblyComplete(ctx, doneJob.ID, 10, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.UpdateJobStage(ctx, doneJob.ID, db.JobStatusCompleted, "Done", "{}", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit rejected with 409 on completed job.
+	editCompletedReq := httptest.NewRequest(http.MethodPatch, "/api/jobs/"+doneJob.ID, strings.NewReader(editForm.Encode()))
+	editCompletedReq.AddCookie(cookie)
+	editCompletedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	editCompletedRec := httptest.NewRecorder()
+	env.server.ServeHTTP(editCompletedRec, editCompletedReq)
+	if editCompletedRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 editing completed job, got %d", editCompletedRec.Code)
+	}
+
+	// Soft duplicate returns 409 with "Transfer anyway", and force=1 succeeds with 201.
+	softDupReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader("url="+url.QueryEscape("https://app.svila.ai/videos/doneweb001")))
+	softDupReq.AddCookie(cookie)
+	softDupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	softDupReq.Header.Set("HX-Request", "true")
+	softDupRec := httptest.NewRecorder()
+	env.server.ServeHTTP(softDupRec, softDupReq)
+	if softDupRec.Code != http.StatusConflict || !strings.Contains(softDupRec.Body.String(), "Transfer anyway") {
+		t.Fatalf("expected 409 soft duplicate alert with Transfer anyway, got %d %q", softDupRec.Code, softDupRec.Body.String())
+	}
+
+	// Cancel active/queued job first? Notice soft duplicate wasn't created yet; force=1 creates it.
+	forceReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader("url="+url.QueryEscape("https://app.svila.ai/videos/doneweb001")+"&force=1"))
+	forceReq.AddCookie(cookie)
+	forceReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	forceRec := httptest.NewRecorder()
+	env.server.ServeHTTP(forceRec, forceReq)
+	if forceRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect on plain form POST with force=1, got %d", forceRec.Code)
+	}
+
+	// QueueUpload on doneJob -> flips upload_enabled=true & status=queued.
+	upReq := httptest.NewRequest(http.MethodPost, "/api/jobs/"+doneJob.ID+"/upload", nil)
+	upReq.AddCookie(cookie)
+	upRec := httptest.NewRecorder()
+	env.server.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusOK || !strings.Contains(upRec.Body.String(), `"uploadEnabled":true`) {
+		t.Fatalf("expected queued upload job JSON, got %d %s", upRec.Code, upRec.Body.String())
+	}
+
+	// DeleteJob on running job returns 409; DeleteJob on cancelled job returns 200.
+	if _, err := env.store.UpdateJobStage(ctx, doneJob.ID, db.JobStatusDownloading, "Downloading", "{}", false); err != nil {
+		t.Fatal(err)
+	}
+	delActiveReq := httptest.NewRequest(http.MethodDelete, "/api/jobs/"+doneJob.ID, nil)
+	delActiveReq.AddCookie(cookie)
+	delActiveRec := httptest.NewRecorder()
+	env.server.ServeHTTP(delActiveRec, delActiveReq)
+	if delActiveRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting active job, got %d", delActiveRec.Code)
+	}
+
+	delCancelledReq := httptest.NewRequest(http.MethodDelete, "/api/jobs/"+jobID, nil)
+	delCancelledReq.AddCookie(cookie)
+	delCancelledRec := httptest.NewRecorder()
+	env.server.ServeHTTP(delCancelledRec, delCancelledReq)
+	if delCancelledRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting cancelled job, got %d %s", delCancelledRec.Code, delCancelledRec.Body.String())
+	}
+}
+
+func TestSSEStreamingAndUserIsolation(t *testing.T) {
+	env := newTestEnv(t)
+	env.sse.HeartbeatInterval = 50 * time.Millisecond
+
+	otherHash, _ := crypto.HashPassword("other-pw")
+	if _, err := env.store.CreateUser(context.Background(), "other", otherHash, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ownerCookie := env.loginCookie(t, "owner", "correct-padel-password")
+	otherCookie := env.loginCookie(t, "other", "other-pw")
+
+	ts := env.newHTTPServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	openSSE := func(c *http.Cookie) *http.Response {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(c)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	ownerResp := openSSE(ownerCookie)
+	defer func() { _ = ownerResp.Body.Close() }()
+	otherResp := openSSE(otherCookie)
+	defer func() { _ = otherResp.Body.Close() }()
+
+	if ct := ownerResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("unexpected SSE Content-Type: %q", ct)
+	}
+	if xab := ownerResp.Header.Get("X-Accel-Buffering"); xab != "no" {
+		t.Fatalf("expected X-Accel-Buffering=no, got %q", xab)
+	}
+
+	ownerLines := make(chan string, 64)
+	go func() {
+		r := bufio.NewReader(ownerResp.Body)
+		for {
+			line, err := r.ReadString('\n')
+			if line != "" {
+				ownerLines <- line
+			}
+			if err != nil {
+				close(ownerLines)
+				return
+			}
+		}
+	}()
+
+	otherLines := make(chan string, 64)
+	go func() {
+		r := bufio.NewReader(otherResp.Body)
+		for {
+			line, err := r.ReadString('\n')
+			if line != "" {
+				otherLines <- line
+			}
+			if err != nil {
+				close(otherLines)
+				return
+			}
+		}
+	}()
+
+	// Wait for initial ping frame on owner stream.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case line := <-ownerLines:
+			if strings.HasPrefix(line, "event: ping") {
+				goto PingSeen
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for initial SSE ping")
+		}
+	}
+PingSeen:
+
+	// Submitting a job for owner triggers jobs-active SSE HTML fragment ONLY for owner.
+	created, err := env.jobs.Submit(context.Background(), env.owner.ID, CreateJobInputForWebTest("https://app.svila.ai/videos/ssevid0001", "SSE Match"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Emit granular EventProgress for created job.
+	progSnap := *created
+	progSnap.Status = db.JobStatusDownloading
+	progSnap.Message = "Downloading segments…"
+	progSnap.ProgressJSON = jobs.MarshalProgressJSON(jobs.JobProgress{
+		Stage: db.JobStatusDownloading,
+		Download: &jobs.DownloadMetrics{
+			Percent:           50,
+			ProcessedSegments: 5,
+			SegmentCount:      10,
+		},
+	})
+	env.server.handleJobEvent(jobs.Event{
+		Kind:   jobs.EventProgress,
+		UserID: env.owner.ID,
+		JobID:  created.ID,
+		Job:    &progSnap,
+	})
+
+	var sawActive, sawProgress bool
+	var inProgressEvent bool
+	var progressData strings.Builder
+	deadline2 := time.After(2 * time.Second)
+	for !(sawActive && sawProgress) {
+		select {
+		case line := <-ownerLines:
+			if strings.Contains(line, "event: jobs-active") {
+				sawActive = true
+				inProgressEvent = false
+			} else if strings.Contains(line, "event: job-progress-"+created.ID) {
+				inProgressEvent = true
+			} else if inProgressEvent {
+				if line == "\n" {
+					sawProgress = true
+					inProgressEvent = false
+				} else {
+					progressData.WriteString(line)
+				}
+			}
+		case <-deadline2:
+			t.Fatalf("timed out waiting for owner SSE events (active=%v progress=%v)", sawActive, sawProgress)
+		}
+	}
+	progHTML := progressData.String()
+	if !strings.Contains(progHTML, "50%") {
+		t.Fatalf("expected granular job-progress HTML to include 50%%, got %q", progHTML)
+	}
+	if strings.Contains(progHTML, "<video") || strings.Contains(progHTML, "Edit details") {
+		t.Fatalf("granular job-progress payload must exclude <video> and Edit details drawer, got %q", progHTML)
+	}
+
+	// Verify other user never received owner's job event.
+	drainTimer := time.After(120 * time.Millisecond)
+	for {
+		select {
+		case line, ok := <-otherLines:
+			if !ok {
+				goto DrainDone
+			}
+			if strings.Contains(line, created.ID) || strings.Contains(line, "SSE Match") {
+				t.Fatalf("SSE isolation violation: other user received %q", line)
+			}
+		case <-drainTimer:
+			goto DrainDone
+		}
+	}
+DrainDone:
+}
+
+func TestVideoRangePlaybackDownloadAndSettingsDiskPanel(t *testing.T) {
+	env := newTestEnvWith(t, testEnvOptions{
+		freeSpaceFn: func(string) (uint64, error) {
+			return 1 << 30, nil // 1 GiB free for disk warning test
+		},
+	})
+	ctx := context.Background()
+
+	otherHash, _ := crypto.HashPassword("other-pw")
+	otherUser, err := env.store.CreateUser(ctx, "other", otherHash, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCookie := env.loginCookie(t, otherUser.Username, "other-pw")
+	cookie := env.loginCookie(t, "owner", "correct-padel-password")
+
+	// Create a completed download-only job with an MP4 file on disk.
+	job, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        env.owner.ID,
+		SourceURL:     "https://app.svila.ai/videos/mp4play001",
+		SvilaVideoID:  "mp4play001",
+		Title:         `Padel "Final": 26/11`,
+		PrivacyStatus: "private",
+		UploadEnabled: false,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	jobDir, _ := jobs.SafeJobDir(env.cfg.JobsDir(), job.ID)
+	if err := os.MkdirAll(jobDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, "match.mp4"), payload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.UpdateJobAssemblyComplete(ctx, job.ID, int64(len(payload)), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.UpdateJobStage(ctx, job.ID, db.JobStatusCompleted, "Ready", "{}", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. HEAD /api/jobs/{id}/video returns 200 + Accept-Ranges + Content-Length.
+	headReq := httptest.NewRequest(http.MethodHead, "/api/jobs/"+job.ID+"/video", nil)
+	headReq.AddCookie(cookie)
+	headRec := httptest.NewRecorder()
+	env.server.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK ||
+		headRec.Header().Get("Accept-Ranges") != "bytes" ||
+		headRec.Header().Get("Content-Length") != fmt.Sprintf("%d", len(payload)) {
+		t.Fatalf("unexpected HEAD /video response: code=%d headers=%v", headRec.Code, headRec.Header())
+	}
+
+	// 2. GET with Range: bytes=0-15 returns 206 Partial Content and exact slice.
+	rangeReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+job.ID+"/video", nil)
+	rangeReq.AddCookie(cookie)
+	rangeReq.Header.Set("Range", "bytes=0-15")
+	rangeRec := httptest.NewRecorder()
+	env.server.ServeHTTP(rangeRec, rangeReq)
+	if rangeRec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", rangeRec.Code)
+	}
+	if got := rangeRec.Body.String(); got != string(payload[:16]) {
+		t.Fatalf("range body = %q, want %q", got, string(payload[:16]))
+	}
+
+	// 3. GET ?download=1 returns sanitized Content-Disposition: attachment.
+	dlReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+job.ID+"/video?download=1", nil)
+	dlReq.AddCookie(cookie)
+	dlRec := httptest.NewRecorder()
+	env.server.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on download, got %d", dlRec.Code)
+	}
+	cd := dlRec.Header().Get("Content-Disposition")
+	if !strings.HasPrefix(cd, "attachment;") || !strings.Contains(cd, ".mp4") || strings.Contains(cd, "/") {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+
+	// 4. Cross-user video access returns 404.
+	crossReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+job.ID+"/video", nil)
+	crossReq.AddCookie(otherCookie)
+	crossRec := httptest.NewRecorder()
+	env.server.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-user /video, got %d", crossRec.Code)
+	}
+
+	// 5. GET /partials/jobs and /partials/jobs/{id} render expected HTML fragments.
+	partReq := httptest.NewRequest(http.MethodGet, "/partials/jobs", nil)
+	partReq.AddCookie(cookie)
+	partRec := httptest.NewRecorder()
+	env.server.ServeHTTP(partRec, partReq)
+	if partRec.Code != http.StatusOK || !strings.Contains(partRec.Body.String(), "mp4play001") {
+		t.Fatalf("expected /partials/jobs to include job card, code=%d", partRec.Code)
+	}
+
+	cardReq := httptest.NewRequest(http.MethodGet, "/partials/jobs/"+job.ID, nil)
+	cardReq.AddCookie(cookie)
+	cardRec := httptest.NewRecorder()
+	env.server.ServeHTTP(cardRec, cardReq)
+	if cardRec.Code != http.StatusOK || !strings.Contains(cardRec.Body.String(), "Preview MP4") {
+		t.Fatalf("expected /partials/jobs/{id} to include Preview MP4, code=%d", cardRec.Code)
+	}
+
+	// Verify ready card shows "Retry upload" and NOT duplicate "Upload to YouTube".
+	readyJob, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        env.owner.ID,
+		SourceURL:     "https://app.svila.ai/videos/readycard1",
+		SvilaVideoID:  "readycard1",
+		Title:         "Ready Match",
+		PrivacyStatus: "private",
+		UploadEnabled: true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyDir, _ := jobs.SafeJobDir(env.cfg.JobsDir(), readyJob.ID)
+	_ = os.MkdirAll(readyDir, 0o750)
+	_ = os.WriteFile(filepath.Join(readyDir, "match.mp4"), payload, 0o640)
+	if _, err := env.store.UpdateJobAssemblyComplete(ctx, readyJob.ID, int64(len(payload)), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.UpdateJobStage(ctx, readyJob.ID, db.JobStatusReady, "Ready", "{}", false); err != nil {
+		t.Fatal(err)
+	}
+	readyCardReq := httptest.NewRequest(http.MethodGet, "/partials/jobs/"+readyJob.ID, nil)
+	readyCardReq.AddCookie(cookie)
+	readyCardRec := httptest.NewRecorder()
+	env.server.ServeHTTP(readyCardRec, readyCardReq)
+	readyHTML := readyCardRec.Body.String()
+	if readyCardRec.Code != http.StatusOK || !strings.Contains(readyHTML, "Retry upload") || strings.Contains(readyHTML, "Upload to YouTube") {
+		t.Fatalf("expected ready card to show Retry upload without Upload to YouTube, code=%d body=%s", readyCardRec.Code, readyHTML)
+	}
+
+	// Verify GET /settings shows 2 MP4 file(s) while both MP4s are on disk.
+	setBeforeReq := httptest.NewRequest(http.MethodGet, "/settings", nil)
+	setBeforeReq.AddCookie(cookie)
+	setBeforeRec := httptest.NewRecorder()
+	env.server.ServeHTTP(setBeforeRec, setBeforeReq)
+	if setBeforeRec.Code != http.StatusOK || !strings.Contains(setBeforeRec.Body.String(), "2 MP4 file(s)") {
+		t.Fatalf("expected settings page with 2 MP4 file(s), code=%d", setBeforeRec.Code)
+	}
+
+	// Verify rune-safe filename sanitization with long multi-byte UTF-8 input.
+	utf8Name := sanitizeDownloadFilename(strings.Repeat("🎾Padel", 40), "utf8vid")
+	if !utf8.ValidString(utf8Name) || !strings.HasSuffix(utf8Name, ".mp4") {
+		t.Fatalf("expected valid UTF-8 .mp4 filename, got %q", utf8Name)
+	}
+
+	// 6. Delete MP4 removes file from disk, preserves history row, and /video returns 404.
+	delMP4Req := httptest.NewRequest(http.MethodDelete, "/api/jobs/"+job.ID+"/mp4", nil)
+	delMP4Req.AddCookie(cookie)
+	delMP4Rec := httptest.NewRecorder()
+	env.server.ServeHTTP(delMP4Rec, delMP4Req)
+	if delMP4Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting MP4, got %d", delMP4Rec.Code)
+	}
+	afterVideoReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+job.ID+"/video", nil)
+	afterVideoReq.AddCookie(cookie)
+	afterVideoRec := httptest.NewRecorder()
+	env.server.ServeHTTP(afterVideoRec, afterVideoReq)
+	if afterVideoRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after MP4 deleted, got %d", afterVideoRec.Code)
+	}
+
+	// 7. GET /settings displays live disk usage, updated 1 MP4 file(s), and below-guard alert when MinFreeDiskGB exceeds free disk.
+	st, err := env.store.GetUserSettings(ctx, env.owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.MinFreeDiskGB = 1000000 // 1 PB ensures real Statfs free bytes are below guard
+	if err := env.store.UpdateUserSettings(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	setReq := httptest.NewRequest(http.MethodGet, "/settings", nil)
+	setReq.AddCookie(cookie)
+	setRec := httptest.NewRecorder()
+	env.server.ServeHTTP(setRec, setReq)
+	body := setRec.Body.String()
+	if setRec.Code != http.StatusOK ||
+		!strings.Contains(body, "1 MP4 file(s)") ||
+		!strings.Contains(body, "Free disk space below minimum guard") {
+		t.Fatalf("expected settings page with 1 MP4 file(s) and low-disk alert, code=%d", setRec.Code)
+	}
+	_ = io.Discard
+}
+
+func CreateJobInputForWebTest(urlStr, title string) jobs.CreateJobInput {
+	return jobs.CreateJobInput{
+		URL:              urlStr,
+		Title:            title,
+		HasUploadEnabled: true,
+		UploadEnabled:    false,
+	}
 }

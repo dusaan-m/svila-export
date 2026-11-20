@@ -1,0 +1,567 @@
+package views
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/dusaan-m/svila-export/internal/jobs"
+)
+
+func oobAttrs(oob bool) templ.Attributes {
+	if oob {
+		return templ.Attributes{"hx-swap-oob": "outerHTML"}
+	}
+	return nil
+}
+
+templ NewTransferSubmitButton(hasActive bool, oob bool) {
+	<button id="new-transfer-submit" class="btn btn-primary btn-full" type="submit" { oobAttrs(oob)... }>
+		if hasActive {
+			Add to queue
+		} else {
+			Start transfer
+		}
+	</button>
+}
+
+templ TransferAlert(tone, title, detail string) {
+	<div class={ "alert", "alert-" + tone } role="status">
+		if title != "" {
+			<div class="alert-title">{ title }</div>
+		}
+		if detail != "" {
+			<div>{ detail }</div>
+		}
+	</div>
+}
+
+templ DuplicateWarningAlert(existing JobViewModel, isActiveConflict bool) {
+	<div class="alert alert-amber" role="alert">
+		<div class="alert-title">
+			if isActiveConflict {
+				Transfer already in progress
+			} else {
+				Match already transferred
+			}
+		</div>
+		<div class="stack" style="gap: 8px; margin-top: 4px;">
+			<div>
+				<strong>{ existing.DisplayTitle }</strong> ({ existing.BadgeLabel }) already exists for this Svila video.
+			</div>
+			<div class="job-actions">
+				<a class="btn btn-secondary btn-compact" href={ templ.SafeURL("#job-" + existing.Job.ID) }>View existing transfer</a>
+				if !isActiveConflict {
+					<button class="btn btn-primary btn-compact" type="submit" name="force" value="1">Transfer anyway</button>
+				}
+			</div>
+		</div>
+	</div>
+}
+
+templ ActiveJobsSection(jobs []JobViewModel) {
+	<div class="section-header">
+		<h2 id="active-heading" class="section-title">Active &amp; Queued</h2>
+		<span class="chip chip-neutral tabular-nums">{ fmt.Sprintf("%d", len(jobs)) }</span>
+	</div>
+	if len(jobs) == 0 {
+		<div class="card empty-state">
+			<strong>No active transfers</strong>
+			<span>Paste a Svila match URL above or share directly from the Svila app.</span>
+		</div>
+	} else {
+		<div class="stack">
+			for _, vm := range jobs {
+				@JobCard(vm)
+			}
+		</div>
+	}
+}
+
+templ HistoryJobsSection(jobs []JobViewModel) {
+	<div class="section-header">
+		<h2 id="history-heading" class="section-title">History</h2>
+		<span class="chip chip-neutral tabular-nums">{ fmt.Sprintf("%d", len(jobs)) }</span>
+	</div>
+	if len(jobs) == 0 {
+		<div class="card empty-state">
+			<strong>No transfer history yet</strong>
+			<span>Completed downloads and YouTube uploads will remain recorded here.</span>
+		</div>
+	} else {
+		<div class="stack">
+			for _, vm := range jobs {
+				@JobCard(vm)
+			}
+		</div>
+	}
+}
+
+templ ActiveJobsSSEPayload(active []JobViewModel) {
+	@ActiveJobsSection(active)
+	@NewTransferSubmitButton(len(active) > 0, true)
+}
+
+templ DashboardJobsOOB(active, history []JobViewModel, updateActive, updateHistory bool) {
+	if updateActive {
+		<section id="active-jobs-section" hx-swap-oob="innerHTML">
+			@ActiveJobsSection(active)
+		</section>
+		@NewTransferSubmitButton(len(active) > 0, true)
+	}
+	if updateHistory {
+		<section id="history-jobs-section" hx-swap-oob="innerHTML">
+			@HistoryJobsSection(history)
+		</section>
+	}
+}
+
+templ JobProgressSlot(vm JobViewModel) {
+	<ol class="stage-timeline" aria-label="Transfer stages">
+		for _, step := range vm.Steps {
+			<li class={ "stage-pill", "is-" + step.State }>
+				<span class="stage-dot" aria-hidden="true"></span>
+				<span>{ step.Label }</span>
+			</li>
+		}
+	</ol>
+	if summary := ComputeActiveProgress(vm); summary.ShowBar {
+		<div class="progress-block">
+			<div class="meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={ fmt.Sprintf("%.0f", summary.Percent) }>
+				<div class="meter-fill" style={ fmt.Sprintf("width: %.1f%%;", summary.Percent) }></div>
+			</div>
+			<div class="telemetry-row tabular-nums">
+				<span class="telemetry-pct">{ summary.PercentLabel }</span>
+				if summary.PrimaryMetric != "" {
+					<span>{ summary.PrimaryMetric }</span>
+				}
+				if summary.RateMetric != "" {
+					<span>{ summary.RateMetric }</span>
+				}
+				if summary.MultiplierLabel != "" {
+					<span>{ summary.MultiplierLabel }</span>
+				}
+				if summary.ETALabel != "" {
+					<span>{ summary.ETALabel }</span>
+				}
+			</div>
+		</div>
+	}
+	if vm.Job.Status == "youtube_processing" && vm.YTProcessing != nil {
+		<div class="yt-status-pills">
+			if vm.YTProcessing.Playable {
+				<span class="stage-pill is-done">
+					<span class="stage-dot" aria-hidden="true"></span>
+					<span>SD playable</span>
+				</span>
+			} else {
+				<span class="stage-pill is-active">
+					<span class="stage-dot" aria-hidden="true"></span>
+					<span>Processing SD…</span>
+				</span>
+			}
+			if vm.YTProcessing.HDReady {
+				<span class="stage-pill is-done">
+					<span class="stage-dot" aria-hidden="true"></span>
+					<span>{ hdReadyLabel(vm.YTProcessing.SourceQuality) }</span>
+				</span>
+			} else if !jobs.IsNonHDSource(vm.YTProcessing.SourceQuality) {
+				<span class="stage-pill is-active">
+					<span class="stage-dot" aria-hidden="true"></span>
+					<span>Waiting for HD…</span>
+				</span>
+			}
+		</div>
+		if !vm.YTProcessing.Playable && vm.YTProcessing.ProcessingPartsTotal > 0 {
+			<div class="progress-block">
+				<div
+					class="meter-track"
+					role="progressbar"
+					aria-valuemin="0"
+					aria-valuemax="100"
+					aria-valuenow={ fmt.Sprintf("%.0f", ytProcessingPercent(vm.YTProcessing)) }
+				>
+					<div class="meter-fill" style={ fmt.Sprintf("width: %.1f%%;", ytProcessingPercent(vm.YTProcessing)) }></div>
+				</div>
+			</div>
+		}
+	}
+	if vm.Job.Message != "" {
+		if vm.Job.Status == "failed" {
+			<div class="alert alert-red job-message">{ vm.Job.Message }</div>
+		} else {
+			<p class="job-message">{ vm.Job.Message }</p>
+		}
+	}
+}
+
+templ JobCard(vm JobViewModel) {
+	<article
+		id={ "job-" + vm.Job.ID }
+		class="card job-card"
+		sse-swap={ "job-card-" + vm.Job.ID }
+		hx-swap="innerHTML settle:0ms"
+	>
+		@JobCardBody(vm)
+	</article>
+}
+
+templ JobCardBody(vm JobViewModel) {
+	<div class="card-header job-card-header" data-job-status={ vm.Job.Status }>
+		<div class="job-title-block">
+			<h3 class="card-title">{ vm.DisplayTitle }</h3>
+			<p class="card-subtitle tabular-nums">{ vm.SummaryLine }</p>
+		</div>
+		<span class={ "chip", vm.BadgeClass, templ.KV("is-pulsing", vm.BadgePulse) }>
+			<span class="chip-dot"></span>
+			{ vm.BadgeLabel }
+		</span>
+	</div>
+	<div
+		id={ "job-" + vm.Job.ID + "-progress" }
+		class="job-progress-slot"
+		sse-swap={ "job-progress-" + vm.Job.ID }
+		hx-swap="innerHTML settle:0ms"
+	>
+		@JobProgressSlot(vm)
+	</div>
+
+	if len(vm.SkippedSegments) > 0 {
+		<div class="alert alert-amber job-notice">
+			<span class="alert-title">Partial assembly notice:</span>
+			<span>{ fmt.Sprintf("Built without %d skipped segment(s).", len(vm.SkippedSegments)) }</span>
+		</div>
+	}
+	if vm.Job.Status == "failed" && len(vm.MissingSegments) > 0 {
+		<div class="alert alert-amber job-notice">
+			<div class="alert-title">{ fmt.Sprintf("%d segment(s) failed to download", len(vm.MissingSegments)) }</div>
+			<div>You can <strong>Retry</strong> downloading the missing segments or <strong>Skip missing parts</strong> to assemble the rest into an MP4.</div>
+		</div>
+	}
+	if vm.Job.YouTubeVideoID != "" && vm.Job.TargetPlaylistID != "" && !vm.Job.PlaylistAdded && vm.Job.PlaylistError != "" {
+		<div class="alert alert-amber job-notice">
+			<div class="alert-title">Could not add video to playlist</div>
+			<div>{ vm.Job.PlaylistError }</div>
+		</div>
+	}
+	if vm.CanPreview || vm.Job.YouTubeURL != "" || vm.CanRetryPlaylist || vm.CanQueueUpload || vm.CanSkipMissing || vm.CanRetry || vm.CanCancel || vm.CanDeleteMP4 || vm.CanDelete {
+		<div class="job-actions">
+			if vm.CanPreview {
+				<button
+					type="button"
+					class="btn btn-secondary btn-compact"
+					data-video-toggle={ vm.Job.ID }
+					aria-expanded="false"
+				>Preview MP4</button>
+				<a
+					class="btn btn-secondary btn-compact"
+					href={ templ.SafeURL("/api/jobs/" + vm.Job.ID + "/video?download=1") }
+				>Download MP4</a>
+			}
+			if vm.Job.YouTubeURL != "" {
+				<a
+					class="btn btn-primary btn-compact"
+					href={ templ.SafeURL(vm.Job.YouTubeURL) }
+					target="_blank"
+					rel="noopener noreferrer"
+				>Watch on YouTube</a>
+			}
+			if vm.CanRetryPlaylist {
+				<button
+					type="button"
+					class="btn btn-amber btn-compact"
+					hx-post={ "/api/jobs/" + vm.Job.ID + "/retry-playlist" }
+					hx-target="#transfers-live"
+					hx-swap="none"
+				>Retry add to playlist</button>
+			}
+			if vm.CanQueueUpload {
+				<button
+					type="button"
+					class="btn btn-primary btn-compact"
+					hx-post={ "/api/jobs/" + vm.Job.ID + "/upload" }
+					hx-target="#transfers-live"
+					hx-swap="none"
+				>Upload to YouTube</button>
+			}
+			if vm.CanSkipMissing {
+				<button
+					type="button"
+					class="btn btn-amber btn-compact"
+					hx-post={ "/api/jobs/" + vm.Job.ID + "/skip-missing" }
+					hx-target="#transfers-live"
+					hx-swap="none"
+				>Skip missing parts</button>
+			}
+			if vm.CanRetry {
+				<button
+					type="button"
+					class="btn btn-secondary btn-compact"
+					hx-post={ "/api/jobs/" + vm.Job.ID + "/retry" }
+					hx-target="#transfers-live"
+					hx-swap="none"
+				>
+					if vm.Job.Status == "ready" {
+						Retry upload
+					} else {
+						Retry
+					}
+				</button>
+			}
+			if vm.CanCancel {
+				<button
+					type="button"
+					class="btn btn-ghost btn-compact"
+					hx-post={ "/api/jobs/" + vm.Job.ID + "/cancel" }
+					hx-target="#transfers-live"
+					hx-swap="none"
+				>Cancel</button>
+			}
+			if vm.CanDeleteMP4 {
+				<button
+					type="button"
+					class="btn btn-ghost btn-compact"
+					hx-delete={ "/api/jobs/" + vm.Job.ID + "/mp4" }
+					hx-target="#transfers-live"
+					hx-swap="none"
+					hx-confirm="Delete the local MP4 file from disk? Transfer history will be kept."
+				>Delete MP4</button>
+			}
+			if vm.CanDelete {
+				<button
+					type="button"
+					class="btn btn-danger-ghost btn-compact"
+					hx-delete={ "/api/jobs/" + vm.Job.ID }
+					hx-target="#transfers-live"
+					hx-swap="none"
+					hx-confirm="Delete this transfer and all its local files?"
+				>Delete</button>
+			}
+		</div>
+	}
+	if vm.CanPreview {
+		<div id={ "job-" + vm.Job.ID + "-video-wrap" } class="video-preview-wrap" hidden>
+			<video
+				id={ "job-" + vm.Job.ID + "-video" }
+				class="video-player"
+				controls
+				playsinline
+				preload="metadata"
+				data-src={ "/api/jobs/" + vm.Job.ID + "/video" }
+			></video>
+		</div>
+	}
+	if vm.CanEdit {
+		<details class="options-panel job-drawer">
+			<summary>Edit details</summary>
+			<form
+				class="options-body"
+				hx-patch={ "/api/jobs/" + vm.Job.ID }
+				hx-target={ "#job-" + vm.Job.ID }
+				hx-swap="innerHTML settle:0ms"
+			>
+				<div id={ "job-" + vm.Job.ID + "-edit-error" }></div>
+				<div class="field">
+					<label for={ "edit-title-" + vm.Job.ID }>Title</label>
+					<input
+						id={ "edit-title-" + vm.Job.ID }
+						name="title"
+						type="text"
+						maxlength="200"
+						value={ vm.Job.Title }
+						placeholder={ editTitlePlaceholder(vm) }
+					/>
+				</div>
+				<div class="field">
+					<label for={ "edit-desc-" + vm.Job.ID }>Description</label>
+					<textarea id={ "edit-desc-" + vm.Job.ID } name="description" maxlength="5000">{ vm.Job.Description }</textarea>
+				</div>
+				<div class="field-grid">
+					<div class="field">
+						<label for={ "edit-privacy-" + vm.Job.ID }>Privacy</label>
+						<select id={ "edit-privacy-" + vm.Job.ID } name="privacy_status">
+							<option value="private" selected?={ vm.Job.PrivacyStatus == "private" }>Private</option>
+							<option value="unlisted" selected?={ vm.Job.PrivacyStatus == "unlisted" }>Unlisted</option>
+							<option value="public" selected?={ vm.Job.PrivacyStatus == "public" }>Public</option>
+						</select>
+					</div>
+					<div class="field">
+						<label for={ "edit-playlist-" + vm.Job.ID }>Target playlist</label>
+						if len(vm.Playlists) > 0 {
+							<select id={ "edit-playlist-" + vm.Job.ID } name="target_playlist_id">
+								@PlaylistSelectOptions(vm.Playlists, vm.Job.TargetPlaylistID, "None", "Playlist (%s)")
+							</select>
+						} else {
+							<input
+								id={ "edit-playlist-" + vm.Job.ID }
+								name="target_playlist_id"
+								type="text"
+								value={ vm.Job.TargetPlaylistID }
+							/>
+						}
+					</div>
+				</div>
+				<div class="actions-end">
+					<button class="btn btn-primary btn-compact" type="submit">Save changes</button>
+				</div>
+			</form>
+		</details>
+	}
+	<details class="options-panel job-drawer">
+		<summary>Details</summary>
+		<div class="options-body">
+			<dl class="detail-grid tabular-nums">
+				<dt>Svila link</dt>
+				<dd><a href={ templ.SafeURL(vm.Job.SourceURL) } target="_blank" rel="noopener noreferrer">{ vm.Job.SourceURL }</a></dd>
+				<dt>Video ID</dt>
+				<dd><span class="code-pill">{ vm.Job.SvilaVideoID }</span></dd>
+				<dt>Mode</dt>
+				<dd>
+					if vm.IsDownloadOnly {
+						Download only
+					} else {
+						Download &amp; YouTube upload
+					}
+				</dd>
+				<dt>Privacy</dt>
+				<dd>{ vm.Job.PrivacyStatus }</dd>
+				if vm.Job.TargetPlaylistID != "" {
+					<dt>Playlist</dt>
+					<dd>
+						if vm.PlaylistTitle != "" {
+							<span>{ vm.PlaylistTitle }</span>
+							<span class="code-pill">{ vm.Job.TargetPlaylistID }</span>
+						} else {
+							<span class="code-pill">{ vm.Job.TargetPlaylistID }</span>
+						}
+						if vm.Job.YouTubeVideoID != "" {
+							if vm.Job.PlaylistAdded {
+								<span> · Added</span>
+							} else if vm.Job.PlaylistError != "" {
+								<span> · Failed</span>
+							}
+						}
+					</dd>
+				}
+				if vm.Job.YouTubeVideoID != "" {
+					<dt>YouTube ID</dt>
+					<dd><span class="code-pill">{ vm.Job.YouTubeVideoID }</span></dd>
+				}
+				if vm.YTProcessing != nil {
+					<dt>YouTube status</dt>
+					<dd>{ youtubeDetailSummary(*vm.YTProcessing) }</dd>
+				}
+				if vm.Meta != nil && (vm.Meta.ClubName != "" || vm.Meta.CourtDisplay() != "") {
+					<dt>Venue</dt>
+					<dd>{ venueDisplay(vm) }</dd>
+				}
+				if vm.Job.SegmentCount != nil {
+					<dt>Segments</dt>
+					<dd>{ fmt.Sprintf("%d", *vm.Job.SegmentCount) }</dd>
+				}
+				if vm.Job.DurationSeconds != nil && *vm.Job.DurationSeconds > 0 {
+					<dt>Duration</dt>
+					<dd>{ FormatDuration(*vm.Job.DurationSeconds) }</dd>
+				}
+				if vm.Job.OutputBytes != nil && *vm.Job.OutputBytes > 0 {
+					<dt>MP4 size</dt>
+					<dd>{ FormatBytes(uint64(*vm.Job.OutputBytes)) }</dd>
+				}
+				<dt>Storage state</dt>
+				<dd>{ fmt.Sprintf("MP4: %s · Segments: %s", vm.Job.MP4State, vm.Job.SegmentsState) }</dd>
+				if vm.Job.MP4DeletedAt != nil {
+					<dt>MP4 deleted</dt>
+					<dd>{ FormatTimestamp(*vm.Job.MP4DeletedAt) }</dd>
+				}
+				if len(vm.SkippedSegments) > 0 {
+					<dt>Skipped segments</dt>
+					<dd>{ fmt.Sprintf("%d (%s)", len(vm.SkippedSegments), strings.Join(vm.SkippedSegments, ", ")) }</dd>
+				}
+				if len(vm.MissingSegments) > 0 {
+					<dt>Missing segments</dt>
+					<dd>{ formatMissingList(vm) }</dd>
+				}
+				<dt>Created</dt>
+				<dd>{ FormatTimestamp(vm.Job.CreatedAt) }</dd>
+				<dt>Updated</dt>
+				<dd>{ FormatTimestamp(vm.Job.UpdatedAt) }</dd>
+			</dl>
+		</div>
+	</details>
+}
+
+func editTitlePlaceholder(vm JobViewModel) string {
+	if vm.Job.PlaylistURL == "" {
+		return "Leave blank to use default title template"
+	}
+	return "Video title"
+}
+
+func venueDisplay(vm JobViewModel) string {
+	if vm.Meta == nil {
+		return ""
+	}
+	club := strings.TrimSpace(vm.Meta.ClubName)
+	court := vm.Meta.CourtDisplay()
+	if club != "" && court != "" {
+		return club + " · " + court
+	}
+	if club != "" {
+		return club
+	}
+	return court
+}
+
+func formatMissingList(vm JobViewModel) string {
+	names := make([]string, 0, len(vm.MissingSegments))
+	for _, seg := range vm.MissingSegments {
+		if seg.Filename != "" {
+			names = append(names, seg.Filename)
+		}
+	}
+	return fmt.Sprintf("%d (%s)", len(vm.MissingSegments), strings.Join(names, ", "))
+}
+
+func hdReadyLabel(sourceQuality string) string {
+	if sourceQuality != "" {
+		return fmt.Sprintf("HD ready (%s)", sourceQuality)
+	}
+	return "HD ready"
+}
+
+func ytProcessingPercent(p *jobs.YouTubeProcessing) float64 {
+	if p == nil || p.ProcessingPartsTotal == 0 {
+		return 0
+	}
+	pct := (float64(p.ProcessingPartsProcessed) / float64(p.ProcessingPartsTotal)) * 100
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func youtubeDetailSummary(p jobs.YouTubeProcessing) string {
+	var parts []string
+	if p.HDReady {
+		parts = append(parts, "HD ready")
+	} else if p.Playable {
+		parts = append(parts, "SD playable")
+	} else if p.ProcessingStatus != "" {
+		parts = append(parts, "Processing: "+p.ProcessingStatus)
+	}
+	if p.Definition != "" {
+		parts = append(parts, "def="+strings.ToUpper(p.Definition))
+	}
+	if p.SourceQuality != "" {
+		parts = append(parts, "source="+p.SourceQuality)
+	}
+	if p.CheckedAt != nil {
+		parts = append(parts, "checked "+FormatTimestamp(*p.CheckedAt))
+	}
+	if len(parts) == 0 {
+		return "Pending"
+	}
+	return strings.Join(parts, " · ")
+}
