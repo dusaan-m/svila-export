@@ -1,0 +1,205 @@
+package views
+
+import "fmt"
+
+templ LibraryPage(data LibraryData) {
+	@AppShell(data.Meta) {
+		@LibraryContent(data)
+	}
+}
+
+templ LibraryContent(data LibraryData) {
+	<div id="library-content" class="stack">
+		<section class="card">
+			<div class="card-header">
+				<div>
+					<h1 class="card-title">Svila Library</h1>
+					if data.SvilaConfigured && data.SvilaEmail != "" {
+						<p class="card-subtitle">
+							Recent matches for <strong>{ data.SvilaEmail }</strong>
+							if data.FetchedAt != nil {
+								<span class="tabular-nums">{ fmt.Sprintf(" · updated %s", FormatTimestamp(*data.FetchedAt)) }</span>
+							}
+						</p>
+					} else {
+						<p class="card-subtitle">Browse recent Svila court recordings and queue matches in one tap.</p>
+					}
+				</div>
+				if data.SvilaConfigured {
+					<div class="job-actions">
+						<button
+							type="button"
+							class="btn btn-secondary btn-compact"
+							hx-get="/partials/library?refresh=1"
+							hx-target="#library-content"
+							hx-swap="outerHTML"
+						>Refresh</button>
+					</div>
+				} else {
+					<span class="chip chip-amber">
+						<span class="chip-dot"></span>
+						Credentials needed
+					</span>
+				}
+			</div>
+			if !data.SvilaConfigured {
+				<div class="stack">
+					<div class="alert alert-amber">
+						<div class="alert-title">Svila credentials not configured yet</div>
+						<div>
+							Add your Svila email and encrypted password in Settings to browse your court recordings directly.
+						</div>
+					</div>
+					<div class="job-actions">
+						<a class="btn btn-primary" href="/settings#svila-account">Configure Svila credentials</a>
+						<a class="btn btn-secondary" href="/">Queue a match by link</a>
+					</div>
+				</div>
+			} else if data.LoadError != "" {
+				<div class="stack">
+					<div class="alert alert-amber" role="status">
+						<div class="alert-title">Could not load Svila library</div>
+						<div>{ data.LoadError }</div>
+					</div>
+					<div class="job-actions">
+						if data.AuthFailed {
+							<a class="btn btn-primary btn-compact" href="/settings#svila-account">Update Svila credentials</a>
+						}
+						<a class="btn btn-secondary btn-compact" href="/">Queue a match by link</a>
+					</div>
+				</div>
+			} else {
+				<div class="stack">
+					if len(data.Warnings) > 0 {
+						<div class="alert alert-amber" role="status">
+							for _, w := range data.Warnings {
+								<div>{ w }</div>
+							}
+						</div>
+					}
+					<div id="library-feedback"></div>
+					if len(data.Items) == 0 {
+						<div class="empty-state">
+							<strong>No recordings found in your Svila library</strong>
+							<span>Recent court matches will appear here automatically, or you can paste any Svila link on Transfers.</span>
+						</div>
+					} else {
+						<div class="library-list">
+							for _, vm := range data.Items {
+								@LibraryItemCard(vm, data.DefaultUploadEnabled)
+							}
+						</div>
+					}
+				</div>
+			}
+		</section>
+	</div>
+}
+
+templ LibraryItemCard(vm LibraryItemViewModel, defaultUploadEnabled bool) {
+	<article id={ "library-item-" + vm.Item.VideoID } class={ "card", "library-item", templ.KV("library-item-archived", vm.StatusKind == "cold_archive") }>
+		<div class="library-item-row">
+			if vm.ThumbnailURL != "" {
+				<img class="library-thumb" src={ vm.ThumbnailURL } alt="" loading="lazy"/>
+			}
+			<div class="library-card-body">
+				<div class="library-card-top">
+					<div class="job-title-block">
+						<h2 class="card-title">{ vm.DisplayTitle }</h2>
+						if vm.SummaryLine != "" {
+							<p class="card-subtitle tabular-nums">{ vm.SummaryLine }</p>
+						}
+					</div>
+					<div class="library-badges">
+						if vm.Item.Shared {
+							<span class="chip chip-neutral">Shared</span>
+						}
+						if vm.BadgeLabel != "" {
+							<span class={ "chip", vm.BadgeClass, templ.KV("is-pulsing", vm.BadgePulse) }>
+								<span class="chip-dot"></span>
+								{ vm.BadgeLabel }
+							</span>
+						}
+					</div>
+				</div>
+				if vm.StatusDetail != "" {
+					<p class={ "job-message", templ.KV("library-archive-hint", vm.StatusKind == "cold_archive") }>{ vm.StatusDetail }</p>
+				}
+				<div class="job-actions">
+					if vm.CanQueue {
+						<form
+							method="post"
+							action="/api/library/queue"
+							hx-post="/api/library/queue"
+							hx-target={ "#library-item-" + vm.Item.VideoID }
+							hx-swap="outerHTML"
+							style="display: inline-flex;"
+						>
+							<input type="hidden" name="url" value={ vm.Item.CanonicalURL }/>
+							<input type="hidden" name="video_id" value={ vm.Item.VideoID }/>
+							if vm.StatusKind == "on_youtube" || vm.StatusKind == "downloaded" {
+								<input type="hidden" name="force" value="1"/>
+								<button type="submit" class="btn btn-secondary btn-compact">Queue again</button>
+							} else if defaultUploadEnabled {
+								<button type="submit" class="btn btn-primary btn-compact">Queue</button>
+							} else {
+								<button type="submit" class="btn btn-primary btn-compact">Queue download</button>
+							}
+						</form>
+					}
+					if vm.ExistingJobID != "" {
+						<a class="btn btn-secondary btn-compact" href={ templ.SafeURL("/#job-" + vm.ExistingJobID) }>View transfer</a>
+					}
+					if vm.YouTubeURL != "" {
+						<a
+							class="btn btn-primary btn-compact"
+							href={ templ.SafeURL(vm.YouTubeURL) }
+							target="_blank"
+							rel="noopener noreferrer"
+						>Watch on YouTube</a>
+					}
+					if vm.Item.CanonicalURL != "" {
+						if vm.StatusKind == "cold_archive" {
+							<a
+								class="btn btn-secondary btn-compact"
+								href={ templ.SafeURL(vm.Item.CanonicalURL) }
+								target="_blank"
+								rel="noopener noreferrer"
+							>Restore in Svila</a>
+						} else {
+							<a
+								class="btn btn-ghost btn-compact"
+								href={ templ.SafeURL(vm.Item.CanonicalURL) }
+								target="_blank"
+								rel="noopener noreferrer"
+							>Svila</a>
+						}
+					}
+				</div>
+			</div>
+		</div>
+	</article>
+}
+
+templ LibraryQueueHTMXResponse(vm LibraryItemViewModel, defaultUploadEnabled bool, alertTone, alertTitle, alertDetail, existingJobID string) {
+	@LibraryItemCard(vm, defaultUploadEnabled)
+	if alertTitle != "" || alertDetail != "" {
+		<div id="library-feedback" hx-swap-oob="innerHTML">
+			<div class={ "alert", "alert-" + alertTone } role="status">
+				if alertTitle != "" {
+					<div class="alert-title">{ alertTitle }</div>
+				}
+				<div class="stack" style="gap: 8px;">
+					if alertDetail != "" {
+						<div>{ alertDetail }</div>
+					}
+					if existingJobID != "" {
+						<div class="job-actions">
+							<a class="btn btn-secondary btn-compact" href={ templ.SafeURL("/#job-" + existingJobID) }>View transfer</a>
+						</div>
+					}
+				</div>
+			</div>
+		</div>
+	}
+}

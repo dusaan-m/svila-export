@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/a-h/templ"
@@ -57,6 +58,9 @@ type Server struct {
 	router        chi.Router
 	staticHandler http.Handler
 	dummyHash     string
+
+	libCacheMu sync.RWMutex
+	libCache   map[string]libraryCacheEntry
 }
 
 func NewServer(deps Dependencies) (*Server, error) {
@@ -67,6 +71,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		deps.Sessions == nil ||
 		deps.Limiter == nil ||
 		deps.Jobs == nil ||
+		deps.Library == nil ||
 		deps.SSE == nil ||
 		deps.Logger == nil {
 		return nil, errors.New("missing required web server dependencies")
@@ -101,6 +106,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		now:           nowFn,
 		staticHandler: http.StripPrefix("/static/", http.FileServer(http.FS(subFS))),
 		dummyHash:     dummyHash,
+		libCache:      make(map[string]libraryCacheEntry),
 	}
 
 	s.jobs.SetEventHandler(s.handleJobEvent)
@@ -134,6 +140,10 @@ func (s *Server) routes() chi.Router {
 		authed.Use(s.sessions.RequireAuth)
 
 		authed.Get("/", s.handleDashboard)
+		authed.Get("/library", s.handleLibrary)
+		authed.Get("/partials/library", s.handleLibraryPartial)
+		authed.Get("/api/library", s.handleLibraryAPI)
+		authed.Post("/api/library/queue", s.handleLibraryQueue)
 		authed.Get("/settings", s.handleSettingsGet)
 		authed.Post("/settings", s.handleSettingsPost)
 		authed.Post("/logout", s.handleLogout)
@@ -383,7 +393,7 @@ func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, validationErr, encErr := s.applySettingsForm(r, settings)
+	svilaChanged, validationErr, encErr := s.applySettingsForm(r, settings)
 	if validationErr != "" {
 		s.renderSettings(w, r, http.StatusBadRequest, user, settings, false, validationErr, "", "")
 		return
@@ -398,6 +408,10 @@ func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("update user settings failed", "err", err)
 		http.Error(w, "failed to save settings", http.StatusInternalServerError)
 		return
+	}
+
+	if svilaChanged {
+		s.invalidateLibraryCache(user.ID)
 	}
 
 	http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)

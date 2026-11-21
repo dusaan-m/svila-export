@@ -163,9 +163,12 @@ func newTestEnvWith(t *testing.T, opts testEnvOptions) *testEnv {
 		Proxy:    proxyCfg,
 		Sessions: auth.NewManager(store, proxyCfg),
 		Limiter:  auth.NewLoginLimiterWithClock(limiterClock),
-		SSE:      sseHub,
-		Logger:   slog.Default(),
-		Now:      opts.now,
+		Library: &testLibraryStub{fn: func(context.Context, svila.Credentials, svila.LibraryListOptions) (*svila.LibraryResult, error) {
+			return &svila.LibraryResult{}, nil
+		}},
+		SSE:    sseHub,
+		Logger: slog.Default(),
+		Now:    opts.now,
 	}
 	if opts.setup != nil {
 		opts.setup(env, &mgrCfg, &deps)
@@ -247,7 +250,7 @@ func TestPublicRoutesAndAuthEnforcement(t *testing.T) {
 		})
 	}
 
-	for _, protectedPath := range []string{"/", "/settings"} {
+	for _, protectedPath := range []string{"/", "/library", "/settings"} {
 		t.Run("unauthed_redirect_"+protectedPath, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, protectedPath, nil)
 			rec := httptest.NewRecorder()
@@ -344,6 +347,16 @@ func TestAuthenticatedFlowsShareTargetSettingsAndLogout(t *testing.T) {
 		}
 		if !strings.Contains(rec.Body.String(), "https://app.svila.ai/video/abc123") {
 			t.Fatalf("expected shared URL pre-filled in dashboard HTML")
+		}
+	})
+
+	t.Run("library_renders", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/library", nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Svila Library") {
+			t.Fatalf("expected 200 Library page, got %d", rec.Code)
 		}
 	})
 
