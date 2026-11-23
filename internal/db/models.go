@@ -25,6 +25,7 @@ type UserSettings struct {
 	YouTubeTokensEnc       []byte
 	YouTubeConnectedAt     *time.Time
 	YouTubeScopes          string
+	YouTubeAuthError       string
 	YouTubeTestingModeWarn bool
 	DefaultTitleTemplate   string
 	DefaultDescription     string

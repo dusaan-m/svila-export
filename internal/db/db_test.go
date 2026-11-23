@@ -193,4 +193,112 @@ func TestSettingsAppSecretsAndJobs(t *testing.T) {
 	if err != nil || !bytes.Equal(sec, []byte("pub-2")) {
 		t.Fatalf("GetAppSecret got %q, err=%v", sec, err)
 	}
+
+	// Empty jobs list
+	jobs, err := store.ListJobsByUser(ctx, u.ID, 50)
+	if err != nil {
+		t.Fatalf("ListJobsByUser: %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("expected 0 jobs, got %d", len(jobs))
+	}
+}
+
+func TestYouTubeTokenLifecycleAndListAllUserSettings(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	u1, err := store.CreateUser(ctx, "owner", "hash-1", true)
+	if err != nil {
+		t.Fatalf("CreateUser 1: %v", err)
+	}
+	u2, err := store.CreateUser(ctx, "other", "hash-2", false)
+	if err != nil {
+		t.Fatalf("CreateUser 2: %v", err)
+	}
+
+	// Verify 002 migration column youtube_auth_error defaults empty
+	st1, err := store.GetUserSettings(ctx, u1.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings u1: %v", err)
+	}
+	if st1.YouTubeAuthError != "" {
+		t.Fatalf("expected empty youtube_auth_error, got %q", st1.YouTubeAuthError)
+	}
+
+	// Set a default playlist ID and save initial YouTube tokens
+	st1.DefaultPlaylistID = "PL_PREF_1"
+	if err := store.UpdateUserSettings(ctx, st1); err != nil {
+		t.Fatalf("UpdateUserSettings: %v", err)
+	}
+	connectedAt := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	if err := store.SaveYouTubeTokens(ctx, u1.ID, []byte("enc-v1"), connectedAt, "https://www.googleapis.com/auth/youtube.force-ssl"); err != nil {
+		t.Fatalf("SaveYouTubeTokens: %v", err)
+	}
+
+	got, err := store.GetUserSettings(ctx, u1.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings after save: %v", err)
+	}
+	if !bytes.Equal(got.YouTubeTokensEnc, []byte("enc-v1")) || got.YouTubeConnectedAt == nil || !got.YouTubeConnectedAt.Equal(connectedAt) {
+		t.Fatalf("unexpected saved tokens: %+v", got)
+	}
+	if got.YouTubeScopes != "https://www.googleapis.com/auth/youtube.force-ssl" || got.YouTubeAuthError != "" {
+		t.Fatalf("unexpected scopes/auth error: %+v", got)
+	}
+
+	// Refresh token update must NOT modify youtube_connected_at
+	if err := store.UpdateYouTubeTokensOnly(ctx, u1.ID, []byte("enc-v2")); err != nil {
+		t.Fatalf("UpdateYouTubeTokensOnly: %v", err)
+	}
+	got, _ = store.GetUserSettings(ctx, u1.ID)
+	if !bytes.Equal(got.YouTubeTokensEnc, []byte("enc-v2")) {
+		t.Fatalf("expected enc-v2 after refresh, got %q", got.YouTubeTokensEnc)
+	}
+	if got.YouTubeConnectedAt == nil || !got.YouTubeConnectedAt.Equal(connectedAt) {
+		t.Fatalf("expected youtube_connected_at preserved (%v), got %v", connectedAt, got.YouTubeConnectedAt)
+	}
+
+	// MarkYouTubeAuthError with clearTokens=true clears tokens and preserves default_playlist_id
+	if err := store.MarkYouTubeAuthError(ctx, u1.ID, "invalid_grant expired", true); err != nil {
+		t.Fatalf("MarkYouTubeAuthError: %v", err)
+	}
+	got, _ = store.GetUserSettings(ctx, u1.ID)
+	if got.YouTubeAuthError != "invalid_grant expired" || len(got.YouTubeTokensEnc) != 0 || got.YouTubeConnectedAt != nil || got.YouTubeScopes != "" {
+		t.Fatalf("expected cleared tokens and auth error, got %+v", got)
+	}
+	if got.DefaultPlaylistID != "PL_PREF_1" {
+		t.Fatalf("expected default_playlist_id preserved, got %q", got.DefaultPlaylistID)
+	}
+
+	// Save again clears youtube_auth_error
+	if err := store.SaveYouTubeTokens(ctx, u1.ID, []byte("enc-v3"), connectedAt.Add(24*time.Hour), "scope"); err != nil {
+		t.Fatalf("SaveYouTubeTokens reconnect: %v", err)
+	}
+	got, _ = store.GetUserSettings(ctx, u1.ID)
+	if got.YouTubeAuthError != "" || !bytes.Equal(got.YouTubeTokensEnc, []byte("enc-v3")) {
+		t.Fatalf("expected auth error cleared on reconnect, got %+v", got)
+	}
+
+	// DisconnectYouTube clears tokens + error while preserving default_playlist_id
+	if err := store.DisconnectYouTube(ctx, u1.ID); err != nil {
+		t.Fatalf("DisconnectYouTube: %v", err)
+	}
+	got, _ = store.GetUserSettings(ctx, u1.ID)
+	if len(got.YouTubeTokensEnc) != 0 || got.YouTubeConnectedAt != nil || got.YouTubeAuthError != "" || got.DefaultPlaylistID != "PL_PREF_1" {
+		t.Fatalf("unexpected state after DisconnectYouTube: %+v", got)
+	}
+
+	// ListAllUserSettings returns both users
+	all, err := store.ListAllUserSettings(ctx)
+	if err != nil {
+		t.Fatalf("ListAllUserSettings: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 user_settings rows, got %d (%v, %v)", len(all), u1.ID, u2.ID)
+	}
 }

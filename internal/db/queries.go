@@ -232,14 +232,14 @@ func (s *Store) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64
 
 const userSettingsSelectCols = `
 	user_id, svila_email, svila_password_enc, youtube_tokens_enc,
-	youtube_connected_at, youtube_scopes, youtube_testing_mode_warn,
+	youtube_connected_at, youtube_scopes, youtube_auth_error, youtube_testing_mode_warn,
 	default_title_template, default_description, default_privacy,
 	default_playlist_id, default_upload_enabled, push_youtube_mode,
 	mp4_retention_mode, mp4_retention_days, min_free_disk_gb,
 	download_concurrency, download_max_mbps, updated_at
 `
 
-func scanUserSettings(scanner interface{ Scan(dest ...any) error }) (UserSettings, error) {
+func scanUserSettings(scanner rowScanner) (UserSettings, error) {
 	var st UserSettings
 	var ytConnectedAt sql.NullString
 	var ytWarn, uploadEnabled int
@@ -247,7 +247,7 @@ func scanUserSettings(scanner interface{ Scan(dest ...any) error }) (UserSetting
 
 	err := scanner.Scan(
 		&st.UserID, &st.SvilaEmail, &st.SvilaPasswordEnc, &st.YouTubeTokensEnc,
-		&ytConnectedAt, &st.YouTubeScopes, &ytWarn,
+		&ytConnectedAt, &st.YouTubeScopes, &st.YouTubeAuthError, &ytWarn,
 		&st.DefaultTitleTemplate, &st.DefaultDescription, &st.DefaultPrivacy,
 		&st.DefaultPlaylistID, &uploadEnabled, &st.PushYouTubeMode,
 		&st.MP4RetentionMode, &st.MP4RetentionDays, &st.MinFreeDiskGB,
@@ -316,6 +316,7 @@ func (s *Store) UpdateUserSettings(ctx context.Context, st *UserSettings) error 
 			youtube_tokens_enc = ?,
 			youtube_connected_at = ?,
 			youtube_scopes = ?,
+			youtube_auth_error = ?,
 			youtube_testing_mode_warn = ?,
 			default_title_template = ?,
 			default_description = ?,
@@ -336,6 +337,7 @@ func (s *Store) UpdateUserSettings(ctx context.Context, st *UserSettings) error 
 		st.YouTubeTokensEnc,
 		nullTime(st.YouTubeConnectedAt),
 		st.YouTubeScopes,
+		st.YouTubeAuthError,
 		boolToInt(st.YouTubeTestingModeWarn),
 		st.DefaultTitleTemplate,
 		st.DefaultDescription,
@@ -365,6 +367,7 @@ func (s *Store) SaveYouTubeTokens(ctx context.Context, userID string, tokensEnc 
 		SET youtube_tokens_enc = ?,
 			youtube_connected_at = ?,
 			youtube_scopes = ?,
+			youtube_auth_error = '',
 			updated_at = ?
 		WHERE user_id = ?
 	`, tokensEnc, FormatTime(connectedAt.UTC()), scopes, FormatTime(now), userID)
@@ -377,9 +380,31 @@ func (s *Store) UpdateYouTubeTokensOnly(ctx context.Context, userID string, toke
 	return s.execExpectRow(ctx, "update refreshed youtube tokens", `
 		UPDATE user_settings
 		SET youtube_tokens_enc = ?,
+			youtube_auth_error = '',
 			updated_at = ?
 		WHERE user_id = ?
 	`, tokensEnc, FormatTime(now), userID)
+}
+
+func (s *Store) MarkYouTubeAuthError(ctx context.Context, userID, authErr string, clearTokens bool) error {
+	now := time.Now().UTC()
+	if clearTokens {
+		return s.execExpectRow(ctx, "mark youtube auth error", `
+			UPDATE user_settings
+			SET youtube_auth_error = ?,
+				youtube_tokens_enc = NULL,
+				youtube_connected_at = NULL,
+				youtube_scopes = '',
+				updated_at = ?
+			WHERE user_id = ?
+		`, authErr, FormatTime(now), userID)
+	}
+	return s.execExpectRow(ctx, "mark youtube auth error", `
+		UPDATE user_settings
+		SET youtube_auth_error = ?,
+			updated_at = ?
+		WHERE user_id = ?
+	`, authErr, FormatTime(now), userID)
 }
 
 func (s *Store) DisconnectYouTube(ctx context.Context, userID string) error {
@@ -389,6 +414,7 @@ func (s *Store) DisconnectYouTube(ctx context.Context, userID string) error {
 		SET youtube_tokens_enc = NULL,
 			youtube_connected_at = NULL,
 			youtube_scopes = '',
+			youtube_auth_error = '',
 			updated_at = ?
 		WHERE user_id = ?
 	`, FormatTime(now), userID)
