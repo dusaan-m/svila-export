@@ -70,6 +70,30 @@ templ AppShell(meta PageMeta) {
 					</nav>
 				</div>
 				<div class="topbar-right">
+					if meta.YouTubeAuthExpired {
+						<a class="chip chip-red" href="/settings#youtube-notifications">
+							<span class="chip-dot"></span>
+							YouTube expired
+						</a>
+					} else if meta.YouTubeConnected && meta.YouTubeWarning != "" {
+						<a
+							class={ "chip", templ.KV("chip-red", meta.YouTubeWarningTone == "red"), templ.KV("chip-amber", meta.YouTubeWarningTone != "red") }
+							href="/settings#youtube-notifications"
+						>
+							<span class="chip-dot"></span>
+							YouTube expiring
+						</a>
+					} else if meta.YouTubeConnected {
+						<a class="chip chip-emerald" href="/settings#youtube-notifications">
+							<span class="chip-dot"></span>
+							YouTube connected
+						</a>
+					} else {
+						<a class="chip chip-neutral" href="/settings#youtube-notifications">
+							<span class="chip-dot"></span>
+							YouTube offline
+						</a>
+					}
 					<form method="post" action="/logout">
 						<button class="btn btn-ghost btn-compact" type="submit">Sign out</button>
 					</form>
@@ -77,6 +101,18 @@ templ AppShell(meta PageMeta) {
 			</div>
 		</header>
 		<main class="container main-content">
+			if meta.YouTubeWarning != "" {
+				<div
+					class={ "alert", "yt-banner-row", templ.KV("alert-red", meta.YouTubeWarningTone == "red"), templ.KV("alert-amber", meta.YouTubeWarningTone != "red") }
+					role="alert"
+				>
+					<div>
+						<div class="alert-title">YouTube authorization attention needed</div>
+						<div>{ meta.YouTubeWarning }</div>
+					</div>
+					<a class="btn btn-secondary btn-compact" href="/settings#youtube-notifications">Reconnect YouTube</a>
+				</div>
+			}
 			{ children... }
 			<footer class="footer-bar">
 				<span>Signed in as <strong>{ meta.Username }</strong></span>

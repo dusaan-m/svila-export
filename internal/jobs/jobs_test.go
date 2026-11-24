@@ -720,3 +720,465 @@ type fakeStatusChecker struct {
 func (f *fakeStatusChecker) CheckVideoProcessing(ctx context.Context, userID, videoID string) (*YouTubeProcessing, error) {
 	return f.fn(ctx, userID, videoID)
 }
+
+func TestManagerNonBlockingYouTubeMonitorPlaylistRetryAndRetention(t *testing.T) {
+	h := newJobsHarness(t)
+	ctx := context.Background()
+
+	// Seed encrypted dummy YouTube token so finishOrUpload enters upload stage.
+	st, err := h.store.GetUserSettings(ctx, h.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.YouTubeTokensEnc = []byte("sealed-token")
+	st.MP4RetentionMode = "after_upload"
+	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	var currentClock atomic.Int64
+	baseTime := time.Date(2026, 11, 23, 20, 0, 0, 0, time.UTC)
+	currentClock.Store(baseTime.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, currentClock.Load()).UTC() }
+
+	var playlistAttempt atomic.Int32
+	var pollCount atomic.Int32
+	allowHD := make(chan struct{})
+	firstMonitoring := make(chan struct{})
+	var firstMonOnce sync.Once
+	secondStarted := make(chan struct{})
+
+	mgr := NewManager(ManagerConfig{
+		Store:                 h.store,
+		Sealer:                h.sealer,
+		DataDir:               h.dataDir,
+		JobsDir:               h.jobsDir,
+		YouTubePollInterval:   20 * time.Millisecond,
+		YouTubeMonitorTimeout: 5 * time.Second,
+		SweepInterval:         time.Hour,
+		Now:                   nowFn,
+		FreeSpace:             func(string) (uint64, error) { return 50 << 30, nil },
+		Resolver: &fakeResolver{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+			parsed, _ := svila.ParseVideoURL(inputURL)
+			if parsed.VideoID == "yt_next_02" {
+				select {
+				case <-secondStarted:
+				default:
+					close(secondStarted)
+				}
+			}
+			return &svila.ResolvedVideo{
+				VideoID:      parsed.VideoID,
+				CanonicalURL: parsed.CanonicalURL,
+				PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-23/" + parsed.VideoID + "/modified_playlist.m3u8",
+				MatchDate:    "2026-11-23",
+			}, nil
+		}},
+		Downloader: &fakeDownloader{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+			_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "000000.ts"), []byte("ts"), 0o640)
+			return &hls.DownloadResult{
+				LocalPlaylistPath: filepath.Join(opts.JobDir, "local.m3u8"),
+				SegmentsDir:       filepath.Join(opts.JobDir, "segments"),
+				DurationSeconds:   10,
+				SegmentCount:      1,
+			}, nil
+		}},
+		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			_ = os.WriteFile(opts.OutputPath, []byte("mp4-bytes-12345"), 0o640)
+			_ = os.RemoveAll(opts.CleanupSegmentsDir)
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 15, SegmentsDeleted: true}, nil
+		}},
+		Uploader: &fakeUploader{fn: func(ctx context.Context, job db.Job, settings db.UserSettings, mp4Path string, onProgress func(UploadMetrics)) (*UploadResult, error) {
+			onProgress(UploadMetrics{Percent: 50, UploadedBytes: 7, TotalBytes: 15, Detail: "Uploading 50%"})
+			if job.SvilaVideoID == "yt_first_01" {
+				return &UploadResult{
+					VideoID:       "ytv_001",
+					VideoURL:      "https://www.youtube.com/watch?v=ytv_001",
+					PlaylistAdded: false,
+					PlaylistError: "playlist not found",
+				}, nil
+			}
+			return &UploadResult{
+				VideoID:       "ytv_002",
+				VideoURL:      "https://www.youtube.com/watch?v=ytv_002",
+				PlaylistAdded: true,
+			}, nil
+		}},
+		PlaylistAdder: &fakePlaylistAdder{fn: func(ctx context.Context, userID, playlistID, videoID string) error {
+			if playlistAttempt.Add(1) == 1 {
+				return errors.New("temporary playlist api error")
+			}
+			return nil
+		}},
+		StatusChecker: &fakeStatusChecker{fn: func(ctx context.Context, userID, videoID string) (*YouTubeProcessing, error) {
+			if videoID == "ytv_001" {
+				firstMonOnce.Do(func() { close(firstMonitoring) })
+				n := pollCount.Add(1)
+				select {
+				case <-allowHD:
+					return &YouTubeProcessing{
+						Playable:         true,
+						HDReady:          true,
+						Definition:       "hd",
+						SourceQuality:    "1080p",
+						UploadStatus:     "processed",
+						ProcessingStatus: "succeeded",
+					}, nil
+				default:
+					if n == 1 {
+						return &YouTubeProcessing{
+							Playable:         false,
+							HDReady:          false,
+							UploadStatus:     "uploaded",
+							ProcessingStatus: "processing",
+						}, nil
+					}
+					return &YouTubeProcessing{
+						Playable:         true,
+						HDReady:          false,
+						Definition:       "sd",
+						SourceQuality:    "1080p",
+						UploadStatus:     "processed",
+						ProcessingStatus: "processing",
+					}, nil
+				}
+			}
+			return &YouTubeProcessing{
+				Playable:         true,
+				HDReady:          true,
+				Definition:       "hd",
+				SourceQuality:    "720p",
+				UploadStatus:     "processed",
+				ProcessingStatus: "succeeded",
+			}, nil
+		}},
+	})
+
+	mgr.Start(ctx)
+	t.Cleanup(func() { _ = mgr.Stop(context.Background()) })
+
+	j1, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL:              "https://app.svila.ai/videos/yt_first_01",
+		TargetPlaylistID: "PL_01",
+		HasPlaylist:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Also submit a download-only job; after_upload retention must NEVER delete it.
+	jDLOnly, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL:              "https://app.svila.ai/videos/dl_only_01",
+		UploadEnabled:    false,
+		HasUploadEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// And a second YouTube job that must run BEFORE j1 finishes HD processing (non-blocking monitor).
+	j2, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL: "https://app.svila.ai/videos/yt_next_02",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	<-firstMonitoring
+	// While j1 is still waiting for HD in youtube_processing, j2 must start and even complete!
+	select {
+	case <-secondStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected FIFO worker to move to j2 without blocking on j1 YouTube HD monitoring")
+	}
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		g2, _ := h.store.GetJob(ctx, j2.ID)
+		gDL, _ := h.store.GetJob(ctx, jDLOnly.ID)
+		return g2.Status == db.JobStatusCompleted && gDL.Status == db.JobStatusCompleted
+	}, "j2 and download-only job completed while j1 still in youtube_processing")
+
+	// Verify after_upload deleted match.mp4 for j1 & j2, while keeping jDLOnly's match.mp4!
+	g1Mid, _ := h.store.GetJob(ctx, j1.ID)
+	if g1Mid.Status != db.JobStatusYouTubeProcessing || g1Mid.MP4State != db.ArtifactStateDeleted || g1Mid.PlaylistAdded || g1Mid.PlaylistError == "" {
+		t.Fatalf("unexpected j1 state during youtube_processing: %+v", g1Mid)
+	}
+	gDL, _ := h.store.GetJob(ctx, jDLOnly.ID)
+	if gDL.MP4State != db.ArtifactStateAvailable {
+		t.Fatalf("expected download-only job MP4 preserved under after_upload mode, got %s", gDL.MP4State)
+	}
+
+	// Retry playlist once (fails), then again (succeeds).
+	if _, err := mgr.RetryAddToPlaylist(ctx, h.user.ID, j1.ID); err == nil {
+		t.Fatal("expected first RetryAddToPlaylist attempt to fail")
+	}
+	g1AfterFail, _ := h.store.GetJob(ctx, j1.ID)
+	if g1AfterFail.PlaylistAdded || !strings.Contains(g1AfterFail.PlaylistError, "temporary playlist api error") {
+		t.Fatalf("expected updated playlist error, got %+v", g1AfterFail)
+	}
+	if _, err := mgr.RetryAddToPlaylist(ctx, h.user.ID, j1.ID); err != nil {
+		t.Fatalf("expected second RetryAddToPlaylist to succeed, got %v", err)
+	}
+	g1AfterPL, _ := h.store.GetJob(ctx, j1.ID)
+	if !g1AfterPL.PlaylistAdded || g1AfterPL.PlaylistError != "" {
+		t.Fatalf("expected playlist added and error cleared, got %+v", g1AfterPL)
+	}
+
+	// Allow HD completion for j1.
+	close(allowHD)
+	waitForCondition(t, 5*time.Second, func() bool {
+		g1, _ := h.store.GetJob(ctx, j1.ID)
+		return g1.Status == db.JobStatusCompleted
+	}, "j1 completed after HD ready")
+
+	g1Done, _ := h.store.GetJob(ctx, j1.ID)
+	proc := ParseYouTubeProcessing(g1Done.YTProcessingJSON)
+	if proc == nil || !proc.Playable || !proc.HDReady || proc.SourceQuality != "1080p" {
+		t.Fatalf("unexpected final yt_processing_json: %+v", proc)
+	}
+
+	// Verify "days" retention sweeper cleans jDLOnly once clock advances past MP4RetentionDays.
+	st, _ = h.store.GetUserSettings(ctx, h.user.ID)
+	st.MP4RetentionMode = "days"
+	st.MP4RetentionDays = 7
+	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	retentionStart := baseTime
+	if gDL.CompletedAt != nil && gDL.CompletedAt.After(retentionStart) {
+		retentionStart = *gDL.CompletedAt
+	}
+	currentClock.Store(retentionStart.UnixNano())
+	sweepRes, err := mgr.SweepRetention(ctx)
+	if err != nil || sweepRes.SweptJobs != 0 {
+		t.Fatalf("expected 0 swept before 7 days elapsed, got %+v err=%v", sweepRes, err)
+	}
+	currentClock.Store(retentionStart.Add(8 * 24 * time.Hour).UnixNano())
+	sweepRes, err = mgr.SweepRetention(ctx)
+	if err != nil || sweepRes.SweptJobs != 1 {
+		t.Fatalf("expected 1 swept after 8 days elapsed, got %+v err=%v", sweepRes, err)
+	}
+	gDLAfterSweep, _ := h.store.GetJob(ctx, jDLOnly.ID)
+	if gDLAfterSweep.MP4State != db.ArtifactStateDeleted || gDLAfterSweep.MP4DeletedAt == nil || gDLAfterSweep.Status != db.JobStatusCompleted {
+		t.Fatalf("expected download-only job MP4 swept and history row kept, got %+v", gDLAfterSweep)
+	}
+}
+
+func TestManagerYouTubeAuthExpiredDuringUploadAndRecoveryMonitor(t *testing.T) {
+	h := newJobsHarness(t)
+	ctx := context.Background()
+
+	st, _ := h.store.GetUserSettings(ctx, h.user.ID)
+	st.YouTubeTokensEnc = []byte("sealed")
+	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(ManagerConfig{
+		Store:                 h.store,
+		Sealer:                h.sealer,
+		DataDir:               h.dataDir,
+		JobsDir:               h.jobsDir,
+		YouTubePollInterval:   15 * time.Millisecond,
+		YouTubeMonitorTimeout: 2 * time.Second,
+		FreeSpace:             func(string) (uint64, error) { return 50 << 30, nil },
+		Resolver: &fakeResolver{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+			return &svila.ResolvedVideo{
+				VideoID:      "auth_exp_01",
+				CanonicalURL: inputURL,
+				PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-23/a/modified_playlist.m3u8",
+				MatchDate:    "2026-11-23",
+			}, nil
+		}},
+		Downloader: &fakeDownloader{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+			_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/0.ts\n#EXT-X-ENDLIST\n"), 0o640)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "0.ts"), []byte("ts"), 0o640)
+			return &hls.DownloadResult{DurationSeconds: 1, SegmentCount: 1}, nil
+		}},
+		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			_ = os.WriteFile(opts.OutputPath, []byte("mp4-data"), 0o640)
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 8, SegmentsDeleted: true}, nil
+		}},
+		Uploader: &fakeUploader{fn: func(ctx context.Context, job db.Job, settings db.UserSettings, mp4Path string, onProgress func(UploadMetrics)) (*UploadResult, error) {
+			return nil, fmt.Errorf("refresh failed: %w", ErrYouTubeAuthExpired)
+		}},
+	})
+	mgr.Start(ctx)
+	t.Cleanup(func() { _ = mgr.Stop(context.Background()) })
+
+	j, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL: "https://app.svila.ai/videos/auth_exp_01",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, _ := h.store.GetJob(ctx, j.ID)
+		return g.Status == db.JobStatusReady
+	}, "auth expired transitions job to ready keeping MP4 intact")
+
+	got, _ := h.store.GetJob(ctx, j.ID)
+	if got.MP4State != db.ArtifactStateAvailable || !strings.Contains(got.Message, "authorization expired") {
+		t.Fatalf("unexpected ready state after auth expiry: %+v", got)
+	}
+
+	// Test startup recovery automatically resumes monitoring a youtube_processing job (including non-HD 480p completion).
+	jYT, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        h.user.ID,
+		SourceURL:     "https://app.svila.ai/videos/rec_yt_sd",
+		SvilaVideoID:  "rec_yt_sd",
+		UploadEnabled: true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateJobUploadComplete(ctx, jYT.ID, "ytv_sd_480", "https://www.youtube.com/watch?v=ytv_sd_480", false, "", "Checking…", "{}", "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr2 := NewManager(ManagerConfig{
+		Store:                 h.store,
+		Sealer:                h.sealer,
+		DataDir:               h.dataDir,
+		JobsDir:               h.jobsDir,
+		YouTubePollInterval:   15 * time.Millisecond,
+		YouTubeMonitorTimeout: 2 * time.Second,
+		StatusChecker: &fakeStatusChecker{fn: func(ctx context.Context, userID, videoID string) (*YouTubeProcessing, error) {
+			return &YouTubeProcessing{
+				Playable:         true,
+				HDReady:          false,
+				Definition:       "sd",
+				SourceQuality:    "480p",
+				UploadStatus:     "processed",
+				ProcessingStatus: "succeeded",
+			}, nil
+		}},
+	})
+	summary, err := mgr2.RecoverOnStartup(ctx)
+	if err != nil || summary.ResumedYouTubeCount != 1 {
+		t.Fatalf("RecoverOnStartup summary=%+v err=%v", summary, err)
+	}
+	mgr2.Start(ctx)
+	t.Cleanup(func() { _ = mgr2.Stop(context.Background()) })
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, _ := h.store.GetJob(ctx, jYT.ID)
+		return g.Status == db.JobStatusCompleted
+	}, "recovered 480p youtube_processing job completes")
+}
+
+func TestManagerYouTubeMonitorTimeoutAndNotFoundLimit(t *testing.T) {
+	h := newJobsHarness(t)
+	ctx := context.Background()
+
+	var clockNs atomic.Int64
+	base := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	clockNs.Store(base.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	jTimeout, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        h.user.ID,
+		SourceURL:     "https://app.svila.ai/videos/yt_timeout",
+		SvilaVideoID:  "yt_timeout",
+		UploadEnabled: true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateJobUploadComplete(ctx, jTimeout.ID, "ytv_to", "https://www.youtube.com/watch?v=ytv_to", false, "", "Checking…", "{}", "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	jNotFound, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        h.user.ID,
+		SourceURL:     "https://app.svila.ai/videos/yt_notfound",
+		SvilaVideoID:  "yt_notfound",
+		UploadEnabled: true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateJobUploadComplete(ctx, jNotFound.ID, "ytv_nf", "https://www.youtube.com/watch?v=ytv_nf", false, "", "Checking…", "{}", "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	var toPolls atomic.Int32
+	var nfPolls atomic.Int32
+	mgr := NewManager(ManagerConfig{
+		Store:                 h.store,
+		Sealer:                h.sealer,
+		DataDir:               h.dataDir,
+		JobsDir:               h.jobsDir,
+		YouTubePollInterval:   15 * time.Millisecond,
+		YouTubeMonitorTimeout: 100 * time.Millisecond,
+		Now:                   nowFn,
+		StatusChecker: &fakeStatusChecker{fn: func(ctx context.Context, userID, videoID string) (*YouTubeProcessing, error) {
+			if videoID == "ytv_to" {
+				if nfPolls.Load() >= 5 && toPolls.Add(1) >= 2 {
+					clockNs.Store(base.Add(200 * time.Millisecond).UnixNano())
+				}
+				return &YouTubeProcessing{
+					Playable:         true,
+					HDReady:          false,
+					Definition:       "sd",
+					ProcessingStatus: "processing",
+				}, nil
+			}
+			nfPolls.Add(1)
+			return nil, ErrYouTubeVideoNotFound
+		}},
+	})
+	if _, err := mgr.RecoverOnStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mgr.Start(ctx)
+	t.Cleanup(func() { _ = mgr.Stop(context.Background()) })
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		g1, _ := h.store.GetJob(ctx, jTimeout.ID)
+		g2, _ := h.store.GetJob(ctx, jNotFound.ID)
+		return g1.Status == db.JobStatusCompleted && g2.Status == db.JobStatusFailed
+	}, "monitor timeout and not-found failure")
+
+	g1, _ := h.store.GetJob(ctx, jTimeout.ID)
+	proc := ParseYouTubeProcessing(g1.YTProcessingJSON)
+	if proc == nil || !proc.TimedOut || !proc.Playable {
+		t.Fatalf("expected TimedOut=true and Playable=true, got %+v", proc)
+	}
+	g2, _ := h.store.GetJob(ctx, jNotFound.ID)
+	if !strings.Contains(g2.Message, "not found") {
+		t.Fatalf("expected not found failure message, got %q", g2.Message)
+	}
+}
+
+type fakeJobNotifier struct {
+	mu            sync.Mutex
+	downloadReady []db.Job
+	jobFailed     []db.Job
+	ytProgress    []ytNotifyCall
+}
+
+type ytNotifyCall struct {
+	Job  db.Job
+	Prev *YouTubeProcessing
+	Cur  YouTubeProcessing
+}
+
+func (n *fakeJobNotifier) NotifyDownloadReady(_ context.Context, job db.Job) {
+	n.mu.Lock()
+	n.downloadReady = append(n.downloadReady, job)
+	n.mu.Unlock()
+}
+
+func (n *fakeJobNotifier) NotifyJobFailed(_ context.Context, job db.Job) {
+	n.mu.Lock()
+	n.jobFailed = append(n.jobFailed, job)
+	n.mu.Unlock()
+}
+
+func (n *fakeJobNotifier) NotifyYouTubeProgress(_ context.Context, job db.Job, prev *YouTubeProcessing, cur YouTubeProcessing) {
+	n.mu.Lock()
+	n.ytProgress = append(n.ytProgress, ytNotifyCall{Job: job, Prev: prev, Cur: cur})
+	n.mu.Unlock()
+}

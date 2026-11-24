@@ -2,7 +2,42 @@ package views
 
 import (
 	"fmt"
+	"net/url"
 )
+
+templ SettingsPlaylistField(selectedID string, playlists []PlaylistOption, connected bool, errMsg string) {
+	<div id="default-playlist-field" class="field">
+		<label for="default_playlist_id">Default YouTube playlist</label>
+		if connected {
+			<div class="playlist-picker-row">
+				<select id="default_playlist_id" name="default_playlist_id">
+					@PlaylistSelectOptions(playlists, selectedID, "None (do not add to a playlist)", "Saved playlist (%s)")
+				</select>
+				<button
+					type="button"
+					class="btn btn-secondary btn-compact"
+					hx-get={ "/api/youtube/playlists?refresh=1&selected=" + url.QueryEscape(selectedID) }
+					hx-target="#default-playlist-field"
+					hx-swap="outerHTML"
+				>Refresh</button>
+			</div>
+			if errMsg != "" {
+				<span class="field-hint" style="color: var(--accent-red);">{ errMsg }</span>
+			} else if len(playlists) == 0 {
+				<span class="field-hint">No YouTube playlists found on this account yet.</span>
+			}
+		} else {
+			<input type="hidden" name="default_playlist_id" value={ selectedID }/>
+			<select id="default_playlist_id" disabled>
+				if selectedID != "" {
+					<option value={ selectedID } selected>{ fmt.Sprintf("Saved playlist (%s) — reconnect YouTube to change", selectedID) }</option>
+				} else {
+					<option value="" selected>Connect YouTube below to load your playlists</option>
+				}
+			</select>
+		}
+	</div>
+}
 
 templ SettingsPage(data SettingsData) {
 	@AppShell(data.Meta) {
@@ -10,6 +45,11 @@ templ SettingsPage(data SettingsData) {
 			<div class="alert alert-emerald" role="status">
 				<div class="alert-title">Settings saved</div>
 				<div>Your preferences and encrypted credentials have been updated in SQLite.</div>
+			</div>
+		}
+		if data.YouTubeFlashMsg != "" {
+			<div class={ "alert", "alert-" + data.YouTubeFlashTone } role="status">
+				<div>{ data.YouTubeFlashMsg }</div>
 			</div>
 		}
 		if data.ErrorMsg != "" {
@@ -102,6 +142,7 @@ templ SettingsPage(data SettingsData) {
 								<option value="public" selected?={ data.Settings.DefaultPrivacy == "public" }>Public</option>
 							</select>
 						</div>
+						@SettingsPlaylistField(data.Settings.DefaultPlaylistID, data.Playlists, data.YouTube.Connected, data.PlaylistError)
 					</div>
 					<label class="toggle-row">
 						<span class="toggle-copy">
@@ -216,10 +257,97 @@ templ SettingsPage(data SettingsData) {
 					</div>
 				</div>
 			</section>
+			<section id="youtube-notifications" class="card">
+				<div class="card-header">
+					<div>
+						<h2 class="card-title">YouTube</h2>
+						<p class="card-subtitle">OAuth2 connection (youtube.force-ssl) for uploads &amp; playlists.</p>
+					</div>
+					if data.YouTube.AuthExpired {
+						<span class="chip chip-red">
+							<span class="chip-dot"></span>
+							Expired
+						</span>
+					} else if data.YouTube.Connected && data.YouTube.ExpiringSoon {
+						<span class={ "chip", templ.KV("chip-red", data.YouTube.WarningTone == "red"), templ.KV("chip-amber", data.YouTube.WarningTone != "red") }>
+							<span class="chip-dot"></span>
+							Expiring soon
+						</span>
+					} else if data.YouTube.Connected {
+						<span class="chip chip-emerald">
+							<span class="chip-dot"></span>
+							Connected
+						</span>
+					} else if data.YouTube.Configured {
+						<span class="chip chip-neutral">Ready to connect</span>
+					} else {
+						<span class="chip chip-amber">OAuth env unset</span>
+					}
+				</div>
+				<div class="stack">
+					if data.YouTube.WarningMessage != "" {
+						<div class={ "alert", templ.KV("alert-red", data.YouTube.WarningTone == "red"), templ.KV("alert-amber", data.YouTube.WarningTone != "red") } role="alert">
+							<div>{ data.YouTube.WarningMessage }</div>
+						</div>
+					}
+					<div class="yt-connect-bar">
+						<div class="stack" style="gap: 4px;">
+							if data.YouTube.Connected {
+								<div class="toggle-title">YouTube account connected</div>
+								if data.YouTube.ConnectedAt != nil {
+									<span class="field-hint tabular-nums">
+										if data.Settings.YouTubeTestingModeWarn {
+											{ fmt.Sprintf("Authorized %s (%d day(s) ago · %d day(s) left in 7-day Testing mode)", FormatTimestamp(*data.YouTube.ConnectedAt), data.YouTube.AgeDays, data.YouTube.DaysRemaining) }
+										} else {
+											{ fmt.Sprintf("Authorized %s", FormatTimestamp(*data.YouTube.ConnectedAt)) }
+										}
+									</span>
+								}
+							} else if data.YouTube.AuthExpired {
+								<div class="toggle-title">Authorization expired or revoked</div>
+								<span class="field-hint">Reconnect your Google account to upload queued and ready matches.</span>
+							} else if data.YouTube.Configured {
+								<div class="toggle-title">Connect YouTube channel</div>
+								<span class="field-hint">Grants upload and playlist management via youtube.force-ssl.</span>
+							} else {
+								<div class="toggle-title">YouTube OAuth credentials not configured</div>
+								<span class="field-hint">
+									Set <span class="code-pill">YOUTUBE_CLIENT_ID</span> and <span class="code-pill">YOUTUBE_CLIENT_SECRET</span>, and add redirect URI <span class="code-pill">{ data.YouTube.RedirectURL }</span>.
+								</span>
+							}
+						</div>
+						if data.YouTube.Configured {
+							<div class="job-actions">
+								if data.YouTube.Connected {
+									<button class="btn btn-secondary btn-compact" type="submit" form="yt-connect-form">Reconnect</button>
+									<button class="btn btn-danger-ghost btn-compact" type="submit" form="yt-disconnect-form">Disconnect</button>
+								} else {
+									<button class="btn btn-primary btn-compact" type="submit" form="yt-connect-form">Connect YouTube</button>
+								}
+							</div>
+						}
+					</div>
+					<label class="toggle-row">
+						<span class="toggle-copy">
+							<span class="toggle-title">Warn at day 6 for Google Testing-mode expiry</span>
+							<span class="field-hint">Google OAuth apps in Testing mode expire refresh tokens after 7 days.</span>
+						</span>
+						<input
+							class="toggle-switch"
+							type="checkbox"
+							name="youtube_testing_mode_warn"
+							value="1"
+							checked?={ data.Settings.YouTubeTestingModeWarn }
+						/>
+					</label>
+				</div>
+			</section>
 			<div class="actions-end">
 				<button class="btn btn-primary btn-full" type="submit">Save settings</button>
 			</div>
 		</form>
+		<form id="yt-connect-form" method="post" action="/api/youtube/connect"></form>
+		<form id="yt-disconnect-form" method="post" action="/api/youtube/disconnect"></form>
 		<section class="card">
 			<div class="card-header">
 				<div>

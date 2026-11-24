@@ -25,6 +25,7 @@ import (
 	"github.com/dusaan-m/svila-export/internal/sse"
 	"github.com/dusaan-m/svila-export/internal/svila"
 	"github.com/dusaan-m/svila-export/internal/web/views"
+	"github.com/dusaan-m/svila-export/internal/youtube"
 )
 
 var shareURLPattern = regexp.MustCompile(`https?://[^\s<>"']+`)
@@ -37,6 +38,7 @@ type Dependencies struct {
 	Sessions *auth.Manager
 	Limiter  *auth.LoginLimiter
 	Jobs     *jobs.Manager
+	YouTube  *youtube.Service
 	Library  svila.LibraryProvider
 	SSE      *sse.Hub
 	Logger   *slog.Logger
@@ -51,6 +53,7 @@ type Server struct {
 	sessions      *auth.Manager
 	limiter       *auth.LoginLimiter
 	jobs          *jobs.Manager
+	youtube       *youtube.Service
 	library       svila.LibraryProvider
 	sse           *sse.Hub
 	logger        *slog.Logger
@@ -100,6 +103,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		sessions:      deps.Sessions,
 		limiter:       deps.Limiter,
 		jobs:          deps.Jobs,
+		youtube:       deps.YouTube,
 		library:       deps.Library,
 		sse:           deps.SSE,
 		logger:        deps.Logger,
@@ -160,12 +164,19 @@ func (s *Server) routes() chi.Router {
 		authed.Post("/api/jobs/{id}/retry", s.handleRetryJob)
 		authed.Post("/api/jobs/{id}/skip-missing", s.handleSkipMissing)
 		authed.Post("/api/jobs/{id}/upload", s.handleQueueUpload)
+		authed.Post("/api/jobs/{id}/retry-playlist", s.handleRetryPlaylist)
 		authed.Delete("/api/jobs/{id}/mp4", s.handleDeleteJobMP4)
 		authed.Post("/api/jobs/{id}/delete-mp4", s.handleDeleteJobMP4)
 		authed.Delete("/api/jobs/{id}", s.handleDeleteJob)
 		authed.Get("/api/jobs/{id}/video", s.handleJobVideo)
 		authed.Head("/api/jobs/{id}/video", s.handleJobVideo)
 
+		authed.Get("/api/youtube/connect", s.handleYouTubeConnect)
+		authed.Post("/api/youtube/connect", s.handleYouTubeConnect)
+		authed.Get("/api/youtube/callback", s.handleYouTubeCallback)
+		authed.Post("/api/youtube/disconnect", s.handleYouTubeDisconnect)
+		authed.Get("/api/youtube/playlists", s.handleYouTubePlaylists)
+		authed.Get("/api/youtube/status", s.handleYouTubeStatus)
 	})
 
 	return r
@@ -375,7 +386,9 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load settings", http.StatusInternalServerError)
 		return
 	}
-	s.renderSettings(w, r, http.StatusOK, user, settings, r.URL.Query().Get("saved") == "1", "", "", "")
+
+	ytTone, ytMsg := youtubeFlashBanner(r)
+	s.renderSettings(w, r, http.StatusOK, user, settings, r.URL.Query().Get("saved") == "1", "", ytTone, ytMsg)
 }
 
 func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
@@ -524,14 +537,21 @@ func (s *Server) renderSettings(
 		BelowGuard:    belowGuard,
 		ErrorMessage:  du.ErrorMessage,
 	}
+	playlists, plErr := s.loadPlaylistOptions(r.Context(), user.ID, settings, true)
+	ytView := s.buildYouTubeStatusView(settings)
 	s.renderTempl(w, r, status, views.SettingsPage(views.SettingsData{
-		Meta:         s.buildPageMeta("Settings", "settings", user, settings),
-		User:         *user,
-		Settings:     *settings,
-		HasSvilaPass: len(settings.SvilaPasswordEnc) > 0,
-		Disk:         disk,
-		SavedBanner:  saved,
-		ErrorMsg:     errMsg,
+		Meta:             s.buildPageMeta("Settings", "settings", user, settings),
+		User:             *user,
+		Settings:         *settings,
+		HasSvilaPass:     len(settings.SvilaPasswordEnc) > 0,
+		Disk:             disk,
+		SavedBanner:      saved,
+		ErrorMsg:         errMsg,
+		YouTube:          ytView,
+		YouTubeFlashTone: ytFlashTone,
+		YouTubeFlashMsg:  ytFlashMsg,
+		Playlists:        playlists,
+		PlaylistError:    plErr,
 	}))
 }
 
@@ -562,12 +582,4 @@ func parseIntInRange(raw string, minVal, maxVal int) (int, error) {
 		return 0, errors.New("out of range")
 	}
 	return v, nil
-}
-
-func (s *Server) buildPageMeta(title, activeTab string, user *db.User, _ *db.UserSettings) views.PageMeta {
-	return views.PageMeta{Title: title, ActiveTab: activeTab, Username: user.Username}
-}
-
-func (s *Server) loadPlaylistOptions(_ context.Context, _ string, _ *db.UserSettings, _ bool) ([]views.PlaylistOption, string) {
-	return nil, ""
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/dusaan-m/svila-export/internal/sse"
 	"github.com/dusaan-m/svila-export/internal/svila"
 	"github.com/dusaan-m/svila-export/internal/web"
+	"github.com/dusaan-m/svila-export/internal/youtube"
 )
 
 func main() {
@@ -134,15 +135,26 @@ func runServe(args []string, logger *slog.Logger) error {
 	hlsDownloader := hls.NewDownloader(nil)
 	ffmpegRunner := ffmpeg.NewRunner(cfg.FFmpegPath)
 
+	ytService := youtube.NewService(youtube.ServiceOptions{
+		ClientID:     cfg.YouTubeClientID,
+		ClientSecret: cfg.YouTubeClientSecret,
+		BaseURL:      cfg.BaseURL,
+		Store:        store,
+		Sealer:       sealer,
+		Logger:       logger,
+	})
 	jobManager := jobs.NewManager(jobs.ManagerConfig{
-		Store:      store,
-		Sealer:     sealer,
-		DataDir:    cfg.DataDir,
-		JobsDir:    cfg.JobsDir(),
-		Resolver:   svilaClient,
-		Downloader: hlsDownloader,
-		Remuxer:    ffmpegRunner,
-		Logger:     logger,
+		Store:         store,
+		Sealer:        sealer,
+		DataDir:       cfg.DataDir,
+		JobsDir:       cfg.JobsDir(),
+		Resolver:      svilaClient,
+		Downloader:    hlsDownloader,
+		Remuxer:       ffmpegRunner,
+		Uploader:      ytService,
+		PlaylistAdder: ytService,
+		StatusChecker: ytService,
+		Logger:        logger,
 	})
 
 	webServer, err := web.NewServer(web.Dependencies{
@@ -153,6 +165,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		Sessions: sessionMgr,
 		Limiter:  limiter,
 		Jobs:     jobManager,
+		YouTube:  ytService,
 		Library:  svilaClient,
 		SSE:      sseHub,
 		Logger:   logger,

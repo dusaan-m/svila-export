@@ -14,9 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/oauth2"
 
 	"github.com/dusaan-m/svila-export/internal/auth"
 	"github.com/dusaan-m/svila-export/internal/config"
@@ -27,6 +30,7 @@ import (
 	"github.com/dusaan-m/svila-export/internal/jobs"
 	"github.com/dusaan-m/svila-export/internal/sse"
 	"github.com/dusaan-m/svila-export/internal/svila"
+	"github.com/dusaan-m/svila-export/internal/youtube"
 )
 
 type testEnv struct {
@@ -163,12 +167,10 @@ func newTestEnvWith(t *testing.T, opts testEnvOptions) *testEnv {
 		Proxy:    proxyCfg,
 		Sessions: auth.NewManager(store, proxyCfg),
 		Limiter:  auth.NewLoginLimiterWithClock(limiterClock),
-		Library: &testLibraryStub{fn: func(context.Context, svila.Credentials, svila.LibraryListOptions) (*svila.LibraryResult, error) {
-			return &svila.LibraryResult{}, nil
-		}},
-		SSE:    sseHub,
-		Logger: slog.Default(),
-		Now:    opts.now,
+		Library:  svila.NewClient(svila.ClientOptions{}),
+		SSE:      sseHub,
+		Logger:   slog.Default(),
+		Now:      opts.now,
 	}
 	if opts.setup != nil {
 		opts.setup(env, &mgrCfg, &deps)
@@ -362,17 +364,17 @@ func TestAuthenticatedFlowsShareTargetSettingsAndLogout(t *testing.T) {
 
 	t.Run("invalid_settings_does_not_save_or_show_password_saved", func(t *testing.T) {
 		form := url.Values{
-			"svila_email":            {"bad@padel.example"},
-			"svila_password":         {"should-not-persist"},
-			"default_title_template": {"match {dd}.{mm}.{yyyy}"},
-			"default_description":    {"Recorded"},
-			"default_privacy":        {"private"},
-			"mp4_retention_mode":     {"keep"},
-			"mp4_retention_days":     {"14"},
-			"min_free_disk_gb":       {"5"},
-			"download_concurrency":   {"99"},
-			"download_max_mbps":      {"700"},
-			"push_youtube_mode":      {"playable"},
+			"svila_email":               {"bad@padel.example"},
+			"svila_password":            {"should-not-persist"},
+			"default_title_template":    {"match {dd}.{mm}.{yyyy}"},
+			"default_description":       {"Recorded"},
+			"default_privacy":           {"private"},
+			"mp4_retention_mode":        {"keep"},
+			"mp4_retention_days":        {"14"},
+			"min_free_disk_gb":          {"5"},
+			"download_concurrency":      {"99"},
+			"download_max_mbps":         {"700"},
+			"push_youtube_mode":         {"playable"},
 		}
 		req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
 		req.AddCookie(cookie)
@@ -512,25 +514,25 @@ func TestJobDuplicatesEditsAndActions(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnvWith(t, testEnvOptions{
 		configureMgr: func(mc *jobs.ManagerConfig) {
-			mc.Resolver = &testResolverStub{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
-				return &svila.ResolvedVideo{
-					VideoID:      "webpipe001",
-					CanonicalURL: inputURL,
-					PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-20/w/modified_playlist.m3u8",
-					MatchDate:    "2026-11-20",
-				}, nil
-			}}
-			mc.Downloader = &testDownloaderStub{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
-				_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
-				_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640)
-				_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "000000.ts"), []byte("ts"), 0o640)
-				return &hls.DownloadResult{DurationSeconds: 10, SegmentCount: 1}, nil
-			}}
-			mc.Remuxer = &testRemuxerStub{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
-				_ = os.WriteFile(opts.OutputPath, []byte("0123456789abcdefMP4DATA"), 0o640)
-				_ = os.RemoveAll(opts.CleanupSegmentsDir)
-				return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 23, SegmentsDeleted: true}, nil
-			}}
+		mc.Resolver = &testResolverStub{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+			return &svila.ResolvedVideo{
+				VideoID:      "webpipe001",
+				CanonicalURL: inputURL,
+				PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-20/w/modified_playlist.m3u8",
+				MatchDate:    "2026-11-20",
+			}, nil
+		}}
+		mc.Downloader = &testDownloaderStub{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+			_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "000000.ts"), []byte("ts"), 0o640)
+			return &hls.DownloadResult{DurationSeconds: 10, SegmentCount: 1}, nil
+		}}
+		mc.Remuxer = &testRemuxerStub{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			_ = os.WriteFile(opts.OutputPath, []byte("0123456789abcdefMP4DATA"), 0o640)
+			_ = os.RemoveAll(opts.CleanupSegmentsDir)
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 23, SegmentsDeleted: true}, nil
+		}}
 		},
 	})
 
@@ -903,6 +905,15 @@ PingSeen:
 DrainDone:
 }
 
+func CreateJobInputForWebTest(urlStr, title string) jobs.CreateJobInput {
+	return jobs.CreateJobInput{
+		URL:              urlStr,
+		Title:            title,
+		HasUploadEnabled: true,
+		UploadEnabled:    false,
+	}
+}
+
 func TestVideoRangePlaybackDownloadAndSettingsDiskPanel(t *testing.T) {
 	env := newTestEnvWith(t, testEnvOptions{
 		freeSpaceFn: func(string) (uint64, error) {
@@ -1093,11 +1104,342 @@ func TestVideoRangePlaybackDownloadAndSettingsDiskPanel(t *testing.T) {
 	_ = io.Discard
 }
 
-func CreateJobInputForWebTest(urlStr, title string) jobs.CreateJobInput {
-	return jobs.CreateJobInput{
-		URL:              urlStr,
-		Title:            title,
-		HasUploadEnabled: true,
-		UploadEnabled:    false,
+func TestYouTubeOAuthPlaylistsWarningsAndRetryPlaylist(t *testing.T) {
+	ctx := context.Background()
+
+	var playlistFailOnce atomic.Bool
+	playlistFailOnce.Store(true)
+
+	mockYT := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			_ = r.ParseForm()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "yt-access-1",
+				"refresh_token": "yt-refresh-1",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/playlists":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"id": "PL_PADEL", "snippet": map[string]any{"title": "Padel Matches"}, "status": map[string]any{"privacyStatus": "unlisted"}},
+					{"id": "PL_TOURN", "snippet": map[string]any{"title": "Tournaments"}, "status": map[string]any{"privacyStatus": "private"}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/youtube/v3/playlistItems":
+			w.Header().Set("Content-Type", "application/json")
+			if playlistFailOnce.Swap(false) {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    404,
+						"message": "Playlist not found.",
+						"errors":  []map[string]any{{"reason": "playlistNotFound"}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "pli_retry_ok"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockYT.Close()
+
+	var clockNs atomic.Int64
+	baseNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	clockNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	env := newTestEnvWith(t, testEnvOptions{
+		configureConfig: func(cfg *config.Config) {
+			cfg.YouTubeClientID = "yt-client-id"
+			cfg.YouTubeClientSecret = "yt-client-secret"
+		},
+		now: nowFn,
+		setup: func(env *testEnv, mgrCfg *jobs.ManagerConfig, deps *Dependencies) {
+			ytSvc := youtube.NewService(youtube.ServiceOptions{
+				ClientID:     env.cfg.YouTubeClientID,
+				ClientSecret: env.cfg.YouTubeClientSecret,
+				BaseURL:      env.cfg.BaseURL,
+				Endpoint: &oauth2.Endpoint{
+					AuthURL:  mockYT.URL + "/auth",
+					TokenURL: mockYT.URL + "/token",
+				},
+				APIBaseURL: mockYT.URL + "/",
+				HTTPClient: mockYT.Client(),
+				Store:      env.store,
+				Sealer:     env.sealer,
+				Now:        nowFn,
+			})
+			mgrCfg.Uploader = ytSvc
+			mgrCfg.PlaylistAdder = ytSvc
+			mgrCfg.StatusChecker = ytSvc
+			mgrCfg.Now = nowFn
+			deps.YouTube = ytSvc
+		},
+	})
+	store := env.store
+	owner := env.owner
+	srv := env.server
+
+	otherHash, _ := crypto.HashPassword("other-padel-password")
+	otherUser, err := store.CreateUser(ctx, "other", otherHash, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	login := func(username, password string) *http.Cookie {
+		return env.loginCookie(t, username, password)
+	}
+
+	ownerCookie := login("owner", "correct-padel-password")
+	otherCookie := login(otherUser.Username, "other-padel-password")
+
+	// 1. Connect sets HttpOnly SameSite=Lax state cookie & redirects to Google OAuth URL with youtube.force-ssl.
+	connReq := httptest.NewRequest(http.MethodPost, "/api/youtube/connect", nil)
+	connReq.AddCookie(ownerCookie)
+	connRec := httptest.NewRecorder()
+	srv.ServeHTTP(connRec, connReq)
+	if connRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on connect, got %d", connRec.Code)
+	}
+	locURL, err := url.Parse(connRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauthState := locURL.Query().Get("state")
+	if oauthState == "" || locURL.Query().Get("scope") != youtube.ScopeForceSSL {
+		t.Fatalf("unexpected oauth redirect URL: %s", locURL.String())
+	}
+	var stateCookie *http.Cookie
+	for _, c := range connRec.Result().Cookies() {
+		if c.Name == ytOAuthStateCookieName {
+			stateCookie = c
+			break
+		}
+	}
+	if stateCookie == nil || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax state cookie, got %+v", stateCookie)
+	}
+
+	// 2. Callback CSRF guards: missing cookie -> 400, mismatched state -> 400, cross-user cookie -> 400.
+	noCookieReq := httptest.NewRequest(http.MethodGet, "/api/youtube/callback?code=c1&state="+url.QueryEscape(oauthState), nil)
+	noCookieReq.AddCookie(ownerCookie)
+	noCookieRec := httptest.NewRecorder()
+	srv.ServeHTTP(noCookieRec, noCookieReq)
+	if noCookieRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 without state cookie, got %d", noCookieRec.Code)
+	}
+
+	badStateReq := httptest.NewRequest(http.MethodGet, "/api/youtube/callback?code=c1&state=wrong-state", nil)
+	badStateReq.AddCookie(ownerCookie)
+	badStateReq.AddCookie(stateCookie)
+	badStateRec := httptest.NewRecorder()
+	srv.ServeHTTP(badStateRec, badStateReq)
+	if badStateRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched state, got %d", badStateRec.Code)
+	}
+
+	crossUserReq := httptest.NewRequest(http.MethodGet, "/api/youtube/callback?code=c1&state="+url.QueryEscape(oauthState), nil)
+	crossUserReq.AddCookie(otherCookie)
+	crossUserReq.AddCookie(stateCookie)
+	crossUserRec := httptest.NewRecorder()
+	srv.ServeHTTP(crossUserRec, crossUserReq)
+	if crossUserRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on cross-user state cookie, got %d", crossUserRec.Code)
+	}
+
+	// 3. Valid callback exchanges code, persists encrypted tokens, and redirects to Settings.
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/youtube/callback?code=auth-code-1&state="+url.QueryEscape(oauthState), nil)
+	cbReq.AddCookie(ownerCookie)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	srv.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusSeeOther || !strings.Contains(cbRec.Header().Get("Location"), "/settings?yt=connected") {
+		t.Fatalf("expected redirect to /settings?yt=connected, got %d %s", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+
+	// 4. Playlists JSON & HTMX partial + saving default_playlist_id in Settings.
+	plReq := httptest.NewRequest(http.MethodGet, "/api/youtube/playlists", nil)
+	plReq.AddCookie(ownerCookie)
+	plRec := httptest.NewRecorder()
+	srv.ServeHTTP(plRec, plReq)
+	if plRec.Code != http.StatusOK || !strings.Contains(plRec.Body.String(), "PL_PADEL") {
+		t.Fatalf("expected playlists JSON with PL_PADEL, got %d %s", plRec.Code, plRec.Body.String())
+	}
+
+	plHTMXReq := httptest.NewRequest(http.MethodGet, "/api/youtube/playlists?refresh=1&selected=PL_PADEL", nil)
+	plHTMXReq.AddCookie(ownerCookie)
+	plHTMXReq.Header.Set("HX-Request", "true")
+	plHTMXRec := httptest.NewRecorder()
+	srv.ServeHTTP(plHTMXRec, plHTMXReq)
+	if plHTMXRec.Code != http.StatusOK || !strings.Contains(plHTMXRec.Body.String(), `id="default-playlist-field"`) || !strings.Contains(plHTMXRec.Body.String(), "Padel Matches") {
+		t.Fatalf("expected HTMX playlist partial, got %d %s", plHTMXRec.Code, plHTMXRec.Body.String())
+	}
+
+	// Save default_playlist_id in Settings and verify Dashboard shows it selected & topbar shows YouTube connected.
+	saveSetForm := url.Values{
+		"svila_email":               {""},
+		"default_title_template":    {"padel {dd}.{mm}.{yyyy}"},
+		"default_description":       {"Match"},
+		"default_privacy":           {"unlisted"},
+		"default_playlist_id":       {"PL_PADEL"},
+		"default_upload_enabled":    {"1"},
+		"youtube_testing_mode_warn": {"1"},
+		"push_youtube_mode":         {"playable"},
+		"mp4_retention_mode":        {"keep"},
+		"mp4_retention_days":        {"14"},
+		"min_free_disk_gb":          {"5"},
+		"download_concurrency":      {"16"},
+		"download_max_mbps":         {"700"},
+	}
+	saveSetReq := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(saveSetForm.Encode()))
+	saveSetReq.AddCookie(ownerCookie)
+	saveSetReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	saveSetRec := httptest.NewRecorder()
+	srv.ServeHTTP(saveSetRec, saveSetReq)
+	if saveSetRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 saving settings, got %d", saveSetRec.Code)
+	}
+
+	dashReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashReq.AddCookie(ownerCookie)
+	dashRec := httptest.NewRecorder()
+	srv.ServeHTTP(dashRec, dashReq)
+	dashBody := dashRec.Body.String()
+	if dashRec.Code != http.StatusOK || !strings.Contains(dashBody, "YouTube connected") || !strings.Contains(dashBody, "Padel Matches") {
+		t.Fatalf("expected dashboard with YouTube connected and Padel Matches playlist option, got %d", dashRec.Code)
+	}
+
+	// 5. Advance clock to Day 6 -> Testing-mode warning appears on dashboard and /api/youtube/status.
+	clockNs.Store(baseNow.Add(6 * 24 * time.Hour).UnixNano())
+	statReq := httptest.NewRequest(http.MethodGet, "/api/youtube/status", nil)
+	statReq.AddCookie(ownerCookie)
+	statRec := httptest.NewRecorder()
+	srv.ServeHTTP(statRec, statReq)
+	if statRec.Code != http.StatusOK || !strings.Contains(statRec.Body.String(), `"expiringSoon":true`) {
+		t.Fatalf("expected expiringSoon=true at day 6, got %d %s", statRec.Code, statRec.Body.String())
+	}
+
+	dashWarnReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashWarnReq.AddCookie(ownerCookie)
+	dashWarnRec := httptest.NewRecorder()
+	srv.ServeHTTP(dashWarnRec, dashWarnReq)
+	if !strings.Contains(dashWarnRec.Body.String(), "YouTube expiring") || !strings.Contains(dashWarnRec.Body.String(), "day 6 of 7") {
+		t.Fatalf("expected day 6 warning banner and chip on dashboard")
+	}
+
+	// Disable youtube_testing_mode_warn -> day 6 warning disappears.
+	saveSetForm.Set("youtube_testing_mode_warn", "0")
+	saveNoWarnReq := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(saveSetForm.Encode()))
+	saveNoWarnReq.AddCookie(ownerCookie)
+	saveNoWarnReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.ServeHTTP(httptest.NewRecorder(), saveNoWarnReq)
+
+	dashNoWarnReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashNoWarnReq.AddCookie(ownerCookie)
+	dashNoWarnRec := httptest.NewRecorder()
+	srv.ServeHTTP(dashNoWarnRec, dashNoWarnReq)
+	if strings.Contains(dashNoWarnRec.Body.String(), "day 6 of 7") {
+		t.Fatalf("expected day 6 warning hidden when toggle disabled")
+	}
+
+	// 6. Partial playlist failure + Retry add to playlist + SD/HD processing pills & JSON API.
+	ytJob, err := store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:           owner.ID,
+		SourceURL:        "https://app.svila.ai/videos/ytpartial1",
+		SvilaVideoID:     "ytpartial1",
+		Title:            "Partial Playlist Job",
+		PrivacyStatus:    "unlisted",
+		TargetPlaylistID: "PL_PADEL",
+		UploadEnabled:    true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateJobUploadComplete(
+		ctx,
+		ytJob.ID,
+		"yt_vid_999",
+		"https://www.youtube.com/watch?v=yt_vid_999",
+		false,
+		"target YouTube playlist was not found",
+		"Playable on YouTube (SD) — waiting for HD processing…",
+		`{"stage":"youtube_processing"}`,
+		`{"playable":true,"hdReady":false,"definition":"sd","sourceQuality":"1080p","processingStatus":"processing"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// JSON GET includes playlistAdded, playlistError, ytProcessing.
+	getJSONReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+ytJob.ID, nil)
+	getJSONReq.AddCookie(ownerCookie)
+	getJSONRec := httptest.NewRecorder()
+	srv.ServeHTTP(getJSONRec, getJSONReq)
+	if getJSONRec.Code != http.StatusOK ||
+		!strings.Contains(getJSONRec.Body.String(), `"playlistAdded":false`) ||
+		!strings.Contains(getJSONRec.Body.String(), `"sourceQuality":"1080p"`) {
+		t.Fatalf("unexpected job JSON: %d %s", getJSONRec.Code, getJSONRec.Body.String())
+	}
+
+	// Card partial shows SD playable pill, Waiting for HD pill, playlist warning, and Retry add to playlist button.
+	cardReq := httptest.NewRequest(http.MethodGet, "/partials/jobs/"+ytJob.ID, nil)
+	cardReq.AddCookie(ownerCookie)
+	cardRec := httptest.NewRecorder()
+	srv.ServeHTTP(cardRec, cardReq)
+	cardHTML := cardRec.Body.String()
+	if cardRec.Code != http.StatusOK ||
+		!strings.Contains(cardHTML, "SD playable") ||
+		!strings.Contains(cardHTML, "Waiting for HD") ||
+		!strings.Contains(cardHTML, "Retry add to playlist") {
+		t.Fatalf("unexpected youtube_processing card HTML: code=%d body=%s", cardRec.Code, cardHTML)
+	}
+
+	// Retry playlist once -> 502; retry again -> 200 and playlistAdded=true.
+	retry1Req := httptest.NewRequest(http.MethodPost, "/api/jobs/"+ytJob.ID+"/retry-playlist", nil)
+	retry1Req.AddCookie(ownerCookie)
+	retry1Req.Header.Set("Accept", "application/json")
+	retry1Rec := httptest.NewRecorder()
+	srv.ServeHTTP(retry1Rec, retry1Req)
+	if retry1Rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on failed retry-playlist, got %d %s", retry1Rec.Code, retry1Rec.Body.String())
+	}
+
+	retry2Req := httptest.NewRequest(http.MethodPost, "/api/jobs/"+ytJob.ID+"/retry-playlist", nil)
+	retry2Req.AddCookie(ownerCookie)
+	retry2Req.Header.Set("Accept", "application/json")
+	retry2Rec := httptest.NewRecorder()
+	srv.ServeHTTP(retry2Rec, retry2Req)
+	if retry2Rec.Code != http.StatusOK || !strings.Contains(retry2Rec.Body.String(), `"playlistAdded":true`) {
+		t.Fatalf("expected 200 and playlistAdded=true on retry-playlist, got %d %s", retry2Rec.Code, retry2Rec.Body.String())
+	}
+
+	// 7. invalid_grant alert MUST show even with youtube_testing_mode_warn=false.
+	if err := store.MarkYouTubeAuthError(ctx, owner.ID, youtube.InvalidGrantUserMessage, true); err != nil {
+		t.Fatal(err)
+	}
+	expiredDashReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	expiredDashReq.AddCookie(ownerCookie)
+	expiredDashRec := httptest.NewRecorder()
+	srv.ServeHTTP(expiredDashRec, expiredDashReq)
+	if !strings.Contains(expiredDashRec.Body.String(), "YouTube expired") || !strings.Contains(expiredDashRec.Body.String(), "invalid_grant") {
+		t.Fatalf("expected red YouTube expired chip and invalid_grant banner even when warning toggle is off")
+	}
+
+	// 8. Disconnect clears tokens/error and preserves default_playlist_id.
+	discReq := httptest.NewRequest(http.MethodPost, "/api/youtube/disconnect", nil)
+	discReq.AddCookie(ownerCookie)
+	discRec := httptest.NewRecorder()
+	srv.ServeHTTP(discRec, discReq)
+	if discRec.Code != http.StatusSeeOther || !strings.Contains(discRec.Header().Get("Location"), "/settings?yt=disconnected") {
+		t.Fatalf("expected redirect to /settings?yt=disconnected, got %d %s", discRec.Code, discRec.Header().Get("Location"))
+	}
+	finalSet, _ := store.GetUserSettings(ctx, owner.ID)
+	if len(finalSet.YouTubeTokensEnc) != 0 || finalSet.YouTubeAuthError != "" || finalSet.DefaultPlaylistID != "PL_PADEL" {
+		t.Fatalf("unexpected final settings after disconnect: %+v", finalSet)
 	}
 }
