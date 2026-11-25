@@ -233,7 +233,7 @@ func (s *Store) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64
 const userSettingsSelectCols = `
 	user_id, svila_email, svila_password_enc, youtube_tokens_enc,
 	youtube_connected_at, youtube_scopes, youtube_auth_error, youtube_testing_mode_warn,
-	default_title_template, default_description, default_privacy,
+	youtube_expiry_warned_for, default_title_template, default_description, default_privacy,
 	default_playlist_id, default_upload_enabled, push_youtube_mode,
 	mp4_retention_mode, mp4_retention_days, min_free_disk_gb,
 	download_concurrency, download_max_mbps, updated_at
@@ -248,7 +248,7 @@ func scanUserSettings(scanner rowScanner) (UserSettings, error) {
 	err := scanner.Scan(
 		&st.UserID, &st.SvilaEmail, &st.SvilaPasswordEnc, &st.YouTubeTokensEnc,
 		&ytConnectedAt, &st.YouTubeScopes, &st.YouTubeAuthError, &ytWarn,
-		&st.DefaultTitleTemplate, &st.DefaultDescription, &st.DefaultPrivacy,
+		&st.YouTubeExpiryWarnedFor, &st.DefaultTitleTemplate, &st.DefaultDescription, &st.DefaultPrivacy,
 		&st.DefaultPlaylistID, &uploadEnabled, &st.PushYouTubeMode,
 		&st.MP4RetentionMode, &st.MP4RetentionDays, &st.MinFreeDiskGB,
 		&st.DownloadConcurrency, &st.DownloadMaxMbps, &updatedStr,
@@ -318,6 +318,7 @@ func (s *Store) UpdateUserSettings(ctx context.Context, st *UserSettings) error 
 			youtube_scopes = ?,
 			youtube_auth_error = ?,
 			youtube_testing_mode_warn = ?,
+			youtube_expiry_warned_for = ?,
 			default_title_template = ?,
 			default_description = ?,
 			default_privacy = ?,
@@ -339,6 +340,7 @@ func (s *Store) UpdateUserSettings(ctx context.Context, st *UserSettings) error 
 		st.YouTubeScopes,
 		st.YouTubeAuthError,
 		boolToInt(st.YouTubeTestingModeWarn),
+		st.YouTubeExpiryWarnedFor,
 		st.DefaultTitleTemplate,
 		st.DefaultDescription,
 		st.DefaultPrivacy,
@@ -368,6 +370,7 @@ func (s *Store) SaveYouTubeTokens(ctx context.Context, userID string, tokensEnc 
 			youtube_connected_at = ?,
 			youtube_scopes = ?,
 			youtube_auth_error = '',
+			youtube_expiry_warned_for = '',
 			updated_at = ?
 		WHERE user_id = ?
 	`, tokensEnc, FormatTime(connectedAt.UTC()), scopes, FormatTime(now), userID)
@@ -415,9 +418,20 @@ func (s *Store) DisconnectYouTube(ctx context.Context, userID string) error {
 			youtube_connected_at = NULL,
 			youtube_scopes = '',
 			youtube_auth_error = '',
+			youtube_expiry_warned_for = '',
 			updated_at = ?
 		WHERE user_id = ?
 	`, FormatTime(now), userID)
+}
+
+func (s *Store) MarkYouTubeExpiryWarned(ctx context.Context, userID, connectedAtKey string) error {
+	now := time.Now().UTC()
+	return s.execExpectRow(ctx, "mark youtube expiry warned", `
+		UPDATE user_settings
+		SET youtube_expiry_warned_for = ?,
+			updated_at = ?
+		WHERE user_id = ?
+	`, connectedAtKey, FormatTime(now), userID)
 }
 
 func (s *Store) SetInitialSvilaCredentials(ctx context.Context, userID, email string, passwordEnc []byte) error {

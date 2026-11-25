@@ -302,3 +302,120 @@ func TestYouTubeTokenLifecycleAndListAllUserSettings(t *testing.T) {
 		t.Fatalf("expected 2 user_settings rows, got %d (%v, %v)", len(all), u1.ID, u2.ID)
 	}
 }
+
+func TestPushSubscriptionsAndExpiryWarnedLifecycle(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	u1, err := store.CreateUser(ctx, "owner", "hash-1", true)
+	if err != nil {
+		t.Fatalf("CreateUser 1: %v", err)
+	}
+	u2, err := store.CreateUser(ctx, "other", "hash-2", false)
+	if err != nil {
+		t.Fatalf("CreateUser 2: %v", err)
+	}
+
+	// Verify 003 migration column defaults empty
+	st1, err := store.GetUserSettings(ctx, u1.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings u1: %v", err)
+	}
+	if st1.YouTubeExpiryWarnedFor != "" {
+		t.Fatalf("expected empty youtube_expiry_warned_for, got %q", st1.YouTubeExpiryWarnedFor)
+	}
+
+	// Save tokens, mark expiry warned, and confirm reset on SaveYouTubeTokens and DisconnectYouTube.
+	conn1 := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	if err := store.SaveYouTubeTokens(ctx, u1.ID, []byte("enc-1"), conn1, "scope"); err != nil {
+		t.Fatalf("SaveYouTubeTokens: %v", err)
+	}
+	connKey := FormatTime(conn1)
+	if err := store.MarkYouTubeExpiryWarned(ctx, u1.ID, connKey); err != nil {
+		t.Fatalf("MarkYouTubeExpiryWarned: %v", err)
+	}
+	if err := store.MarkYouTubeExpiryWarned(ctx, "missing-user", connKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing user, got %v", err)
+	}
+	st1, _ = store.GetUserSettings(ctx, u1.ID)
+	if st1.YouTubeExpiryWarnedFor != connKey {
+		t.Fatalf("expected youtube_expiry_warned_for=%q, got %q", connKey, st1.YouTubeExpiryWarnedFor)
+	}
+
+	// Reconnecting YouTube resets youtube_expiry_warned_for
+	if err := store.SaveYouTubeTokens(ctx, u1.ID, []byte("enc-2"), conn1.Add(48*time.Hour), "scope"); err != nil {
+		t.Fatalf("SaveYouTubeTokens reconnect: %v", err)
+	}
+	st1, _ = store.GetUserSettings(ctx, u1.ID)
+	if st1.YouTubeExpiryWarnedFor != "" {
+		t.Fatalf("expected youtube_expiry_warned_for reset on reconnect, got %q", st1.YouTubeExpiryWarnedFor)
+	}
+
+	if err := store.MarkYouTubeExpiryWarned(ctx, u1.ID, "warn-key"); err != nil {
+		t.Fatalf("MarkYouTubeExpiryWarned 2: %v", err)
+	}
+	if err := store.DisconnectYouTube(ctx, u1.ID); err != nil {
+		t.Fatalf("DisconnectYouTube: %v", err)
+	}
+	st1, _ = store.GetUserSettings(ctx, u1.ID)
+	if st1.YouTubeExpiryWarnedFor != "" {
+		t.Fatalf("expected youtube_expiry_warned_for reset on disconnect, got %q", st1.YouTubeExpiryWarnedFor)
+	}
+
+	// Push subscriptions upsert, list, count, scoped delete, and delete by ID.
+	sub1, err := store.UpsertPushSubscription(ctx, u1.ID, "https://push.example/ep1", "p256-1", "auth-1")
+	if err != nil {
+		t.Fatalf("UpsertPushSubscription 1: %v", err)
+	}
+	if sub1.ID == "" || sub1.UserID != u1.ID || sub1.Endpoint != "https://push.example/ep1" {
+		t.Fatalf("unexpected sub1: %+v", sub1)
+	}
+
+	// Re-upserting same endpoint updates keys and keeps single row.
+	sub1Updated, err := store.UpsertPushSubscription(ctx, u1.ID, "https://push.example/ep1", "p256-1b", "auth-1b")
+	if err != nil {
+		t.Fatalf("UpsertPushSubscription conflict update: %v", err)
+	}
+	if sub1Updated.P256dh != "p256-1b" || sub1Updated.Auth != "auth-1b" {
+		t.Fatalf("expected updated keys, got %+v", sub1Updated)
+	}
+
+	sub2, err := store.UpsertPushSubscription(ctx, u1.ID, "https://push.example/ep2", "p256-2", "auth-2")
+	if err != nil {
+		t.Fatalf("UpsertPushSubscription 2: %v", err)
+	}
+
+	cnt, err := store.CountPushSubscriptionsByUser(ctx, u1.ID)
+	if err != nil || cnt != 2 {
+		t.Fatalf("CountPushSubscriptionsByUser got %d, err=%v", cnt, err)
+	}
+	list, err := store.ListPushSubscriptionsByUser(ctx, u1.ID)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListPushSubscriptionsByUser got %d, err=%v", len(list), err)
+	}
+
+	// Cross-user DeletePushSubscriptionByEndpoint must not delete u1's subscription.
+	deleted, err := store.DeletePushSubscriptionByEndpoint(ctx, u2.ID, "https://push.example/ep1")
+	if err != nil || deleted {
+		t.Fatalf("expected cross-user delete false, got deleted=%v err=%v", deleted, err)
+	}
+
+	// Owning user delete succeeds.
+	deleted, err = store.DeletePushSubscriptionByEndpoint(ctx, u1.ID, "https://push.example/ep1")
+	if err != nil || !deleted {
+		t.Fatalf("expected owner delete true, got deleted=%v err=%v", deleted, err)
+	}
+
+	// DeletePushSubscriptionByID removes sub2.
+	if err := store.DeletePushSubscriptionByID(ctx, sub2.ID); err != nil {
+		t.Fatalf("DeletePushSubscriptionByID: %v", err)
+	}
+	cnt, err = store.CountPushSubscriptionsByUser(ctx, u1.ID)
+	if err != nil || cnt != 0 {
+		t.Fatalf("expected 0 remaining push subscriptions, got %d, err=%v", cnt, err)
+	}
+}

@@ -27,6 +27,7 @@ type UserSettings struct {
 	YouTubeScopes          string
 	YouTubeAuthError       string
 	YouTubeTestingModeWarn bool
+	YouTubeExpiryWarnedFor string
 	DefaultTitleTemplate   string
 	DefaultDescription     string
 	DefaultPrivacy         string
@@ -145,4 +146,13 @@ func (j Job) IsCancellable() bool {
 type AppSecret struct {
 	Key   string
 	Value []byte
+}
+
+type PushSubscription struct {
+	ID        string
+	UserID    string
+	Endpoint  string
+	P256dh    string
+	Auth      string
+	CreatedAt time.Time
 }
