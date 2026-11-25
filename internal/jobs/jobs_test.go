@@ -1182,3 +1182,146 @@ func (n *fakeJobNotifier) NotifyYouTubeProgress(_ context.Context, job db.Job, p
 	n.ytProgress = append(n.ytProgress, ytNotifyCall{Job: job, Prev: prev, Cur: cur})
 	n.mu.Unlock()
 }
+
+func TestManagerJobNotifierHooks(t *testing.T) {
+	h := newJobsHarness(t)
+	ctx := context.Background()
+
+	st, _ := h.store.GetUserSettings(ctx, h.user.ID)
+	st.YouTubeTokensEnc = []byte("sealed")
+	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	notifier := &fakeJobNotifier{}
+	var freeBytes atomic.Uint64
+	freeBytes.Store(50 << 30)
+
+	mgr := NewManager(ManagerConfig{
+		Store:                 h.store,
+		Sealer:                h.sealer,
+		DataDir:               h.dataDir,
+		JobsDir:               h.jobsDir,
+		Notifier:              notifier,
+		YouTubePollInterval:   15 * time.Millisecond,
+		YouTubeMonitorTimeout: 2 * time.Second,
+		FreeSpace: func(string) (uint64, error) {
+			return freeBytes.Load(), nil
+		},
+		Resolver: &fakeResolver{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+			parsed, _ := svila.ParseVideoURL(inputURL)
+			return &svila.ResolvedVideo{
+				VideoID:      parsed.VideoID,
+				CanonicalURL: parsed.CanonicalURL,
+				PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-25/" + parsed.VideoID + "/modified_playlist.m3u8",
+				MatchDate:    "2026-11-25",
+			}, nil
+		}},
+		Downloader: &fakeDownloader{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+			if strings.Contains(opts.PlaylistURL, "missing_01") {
+				return nil, &hls.MissingSegmentsError{
+					Segments: []hls.MissingSegment{{Index: 1, Filename: "000001.ts", URL: "https://cdn/000001.ts", Error: "404"}},
+				}
+			}
+			_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640)
+			_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "000000.ts"), []byte("ts"), 0o640)
+			return &hls.DownloadResult{DurationSeconds: 5, SegmentCount: 1}, nil
+		}},
+		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			_ = os.WriteFile(opts.OutputPath, []byte("mp4-data"), 0o640)
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 8, SegmentsDeleted: true}, nil
+		}},
+		Uploader: &fakeUploader{fn: func(ctx context.Context, job db.Job, settings db.UserSettings, mp4Path string, onProgress func(UploadMetrics)) (*UploadResult, error) {
+			return &UploadResult{VideoID: "yt_" + job.SvilaVideoID, VideoURL: "https://www.youtube.com/watch?v=yt_" + job.SvilaVideoID}, nil
+		}},
+		StatusChecker: &fakeStatusChecker{fn: func(ctx context.Context, userID, videoID string) (*YouTubeProcessing, error) {
+			if strings.Contains(videoID, "yt_fail") {
+				return &YouTubeProcessing{ProcessingStatus: "failed", FailureReason: "codec error"}, nil
+			}
+			return &YouTubeProcessing{Playable: true, HDReady: true, SourceQuality: "1080p", ProcessingStatus: "succeeded"}, nil
+		}},
+	})
+	mgr.Start(ctx)
+	t.Cleanup(func() { _ = mgr.Stop(context.Background()) })
+
+	// 1. Download-only job triggers NotifyDownloadReady.
+	jDL, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL:              "https://app.svila.ai/videos/dl_notify_01",
+		UploadEnabled:    false,
+		HasUploadEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, _ := h.store.GetJob(ctx, jDL.ID)
+		return g.Status == db.JobStatusCompleted
+	}, "dl job completes")
+
+	// 2. Missing segments failure triggers NotifyJobFailed.
+	jMiss, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL: "https://app.svila.ai/videos/missing_01",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, _ := h.store.GetJob(ctx, jMiss.ID)
+		return g.Status == db.JobStatusFailed
+	}, "missing job fails")
+
+	// 3. Low disk failure triggers NotifyJobFailed.
+	freeBytes.Store(1 << 30)
+	jDisk, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL: "https://app.svila.ai/videos/lowdisk_01",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, _ := h.store.GetJob(ctx, jDisk.ID)
+		return g.Status == db.JobStatusFailed
+	}, "low disk job fails")
+	freeBytes.Store(50 << 30)
+
+	// 4. YouTube success triggers NotifyYouTubeProgress and YouTube failure triggers NotifyJobFailed only.
+	jYT, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL: "https://app.svila.ai/videos/yt_ok_01",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jYTFail, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL: "https://app.svila.ai/videos/yt_fail_01",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		g1, _ := h.store.GetJob(ctx, jYT.ID)
+		g2, _ := h.store.GetJob(ctx, jYTFail.ID)
+		return g1.Status == db.JobStatusCompleted && g2.Status == db.JobStatusFailed
+	}, "yt jobs settle")
+
+	// Stop drains notifyWG so all async notifications are guaranteed delivered before assertions.
+	if err := mgr.Stop(ctx); err != nil {
+		t.Fatalf("mgr.Stop: %v", err)
+	}
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if len(notifier.downloadReady) != 1 || notifier.downloadReady[0].ID != jDL.ID {
+		t.Fatalf("expected 1 NotifyDownloadReady for %s, got %+v", jDL.ID, notifier.downloadReady)
+	}
+	if len(notifier.jobFailed) != 3 {
+		var ids []string
+		for _, fj := range notifier.jobFailed {
+			ids = append(ids, fj.SvilaVideoID+":"+fj.Status+":"+fj.Message)
+		}
+		t.Fatalf("expected 3 NotifyJobFailed calls (missing, lowdisk, yt_fail), got %d: %v", len(notifier.jobFailed), ids)
+	}
+	if len(notifier.ytProgress) != 1 || notifier.ytProgress[0].Job.ID != jYT.ID {
+		t.Fatalf("expected 1 NotifyYouTubeProgress call for %s only, got %+v", jYT.ID, notifier.ytProgress)
+	}
+}
