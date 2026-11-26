@@ -1,26 +1,40 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/oauth2"
+
+	"github.com/dusaan-m/svila-export/internal/auth"
 	"github.com/dusaan-m/svila-export/internal/config"
 	"github.com/dusaan-m/svila-export/internal/crypto"
 	"github.com/dusaan-m/svila-export/internal/db"
+	"github.com/dusaan-m/svila-export/internal/ffmpeg"
+	"github.com/dusaan-m/svila-export/internal/hls"
 	"github.com/dusaan-m/svila-export/internal/jobs"
 	"github.com/dusaan-m/svila-export/internal/notify"
 	"github.com/dusaan-m/svila-export/internal/svila"
+	"github.com/dusaan-m/svila-export/internal/youtube"
 )
 
 type testLibraryStub struct {
@@ -561,6 +575,588 @@ func TestWebPushEndpointsAndTestDelivery(t *testing.T) {
 	srv.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"removed":true`) || !strings.Contains(delRec.Body.String(), `"count":0`) {
 		t.Fatalf("expected 200 removed:true count:0 on DELETE /api/push/subscribe, got %d %s", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestEndToEndBehindSimulatedCloudflareTunnel(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Real TLS Web Push endpoint recording every encrypted VAPID push.
+	var (
+		pushMu       sync.Mutex
+		pushedCount  int
+		pushRequests []string
+	)
+	mockPush := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "vapid t=") || r.Header.Get("Content-Encoding") != "aes128gcm" || len(body) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		pushMu.Lock()
+		pushedCount++
+		pushRequests = append(pushRequests, r.URL.Path)
+		pushMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer mockPush.Close()
+
+	// 2. Mock YouTube OAuth + Resumable Upload + Playlists + SD->HD Video Monitor.
+	var (
+		ytPollStep atomic.Int32
+		ytBaseURL  string
+	)
+	mockYT := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			_ = r.ParseForm()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "yt-e2e-acc",
+				"refresh_token": "yt-e2e-ref",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/playlists":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"id": "PL_E2E", "snippet": map[string]any{"title": "Court Matches"}, "status": map[string]any{"privacyStatus": "unlisted"}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/upload/youtube/v3/videos":
+			_, _ = io.ReadAll(r.Body)
+			if r.URL.Query().Get("uploadType") == "resumable" {
+				w.Header().Set("Location", ytBaseURL+"/upload/session/e2e")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "yt_e2e_vid_1"})
+		case (r.Method == http.MethodPost || r.Method == http.MethodPut) && r.URL.Path == "/upload/session/e2e":
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "yt_e2e_vid_1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/youtube/v3/playlistItems":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "pli_e2e_1"})
+		case r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/videos":
+			step := ytPollStep.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if step == 1 {
+				// First poll: SD playable, HD still processing.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{
+						"id": "yt_e2e_vid_1",
+						"status": map[string]any{
+							"uploadStatus": "processed",
+						},
+						"contentDetails": map[string]any{
+							"definition": "sd",
+						},
+						"processingDetails": map[string]any{
+							"processingStatus": "processing",
+						},
+					}},
+				})
+				return
+			}
+			// Second poll: HD ready!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"id": "yt_e2e_vid_1",
+					"status": map[string]any{
+						"uploadStatus": "processed",
+					},
+					"contentDetails": map[string]any{
+						"definition": "hd",
+					},
+					"processingDetails": map[string]any{
+						"processingStatus": "succeeded",
+					},
+					"fileDetails": map[string]any{
+						"videoStreams": []map[string]any{{"widthPixels": 1920, "heightPixels": 1080}},
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockYT.Close()
+	ytBaseURL = mockYT.URL
+
+	var clockNs atomic.Int64
+	baseNow := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	clockNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	mp4Sample := []byte("0123456789ABCDEF-e2e-mp4-content")
+	libStub := &testLibraryStub{
+		fn: func(ctx context.Context, creds svila.Credentials, opts svila.LibraryListOptions) (*svila.LibraryResult, error) {
+			return &svila.LibraryResult{
+				Items: []svila.LibraryItem{{
+					VideoID:         "e2e_match_01",
+					CanonicalURL:    "https://app.svila.ai/videos/e2e_match_01",
+					Playable:        true,
+					MatchDate:       "2026-11-26",
+					ClubName:        "Svila Club",
+					CourtName:       "Court 2",
+					DurationSeconds: 120,
+					Metadata: svila.MatchMetadata{
+						VideoID:         "e2e_match_01",
+						ClubName:        "Svila Club",
+						CourtName:       "Court 2",
+						DurationSeconds: 120,
+					},
+				}},
+			}, nil
+		},
+	}
+
+	var (
+		notifySvc *notify.Service
+		ytSvc     *youtube.Service
+	)
+	env := newTestEnvWith(t, testEnvOptions{
+		configureConfig: func(cfg *config.Config) {
+			proxies, err := config.ParseTrustedProxies(config.DefaultTrustedProxies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.BaseURL = "https://svila.tunnel.test"
+			cfg.TrustedProxies = proxies
+			cfg.OwnerPassword = "e2e-padel-password"
+			cfg.YouTubeClientID = "yt-e2e-client"
+			cfg.YouTubeClientSecret = "yt-e2e-secret"
+		},
+		now: nowFn,
+		setup: func(env *testEnv, mgrCfg *jobs.ManagerConfig, deps *Dependencies) {
+			notifySvc = notify.NewService(notify.ServiceOptions{
+				Store:      env.store,
+				Sealer:     env.sealer,
+				BaseURL:    env.cfg.BaseURL,
+				HTTPClient: mockPush.Client(),
+				Now:        nowFn,
+			})
+			if err := notifySvc.EnsureVAPIDKeys(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			ytSvc = youtube.NewService(youtube.ServiceOptions{
+				ClientID:     env.cfg.YouTubeClientID,
+				ClientSecret: env.cfg.YouTubeClientSecret,
+				BaseURL:      env.cfg.BaseURL,
+				Endpoint: &oauth2.Endpoint{
+					AuthURL:  mockYT.URL + "/auth",
+					TokenURL: mockYT.URL + "/token",
+				},
+				APIBaseURL: mockYT.URL + "/",
+				HTTPClient: mockYT.Client(),
+				Store:      env.store,
+				Sealer:     env.sealer,
+				Now:        nowFn,
+				OnAuthInvalid: func(userID string, _ error) {
+					notifySvc.NotifyYouTubeAuthExpiredAsync(userID)
+				},
+			})
+
+			mgrCfg.YouTubePollInterval = 20 * time.Millisecond
+			mgrCfg.YouTubeMonitorTimeout = 5 * time.Second
+			mgrCfg.Now = nowFn
+			mgrCfg.Resolver = &testResolverStub{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+				parsed, _ := svila.ParseVideoURL(inputURL)
+				return &svila.ResolvedVideo{
+					VideoID:      parsed.VideoID,
+					CanonicalURL: parsed.CanonicalURL,
+					PlaylistURL:  "https://cdn.smartcourt.ai/2026-11-26/" + parsed.VideoID + "/modified_playlist.m3u8",
+					MatchDate:    "2026-11-26",
+					Metadata: svila.MatchMetadata{
+						VideoID:   parsed.VideoID,
+						ClubName:  "Svila Club",
+						CourtName: "Court 2",
+					},
+				}, nil
+			}}
+			mgrCfg.Downloader = &testDownloaderStub{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+				if strings.Contains(opts.PlaylistURL, "e2e_fail_03") {
+					return nil, errors.New("simulated CDN failure")
+				}
+				_ = os.MkdirAll(filepath.Join(opts.JobDir, "segments"), 0o750)
+				_ = os.WriteFile(filepath.Join(opts.JobDir, "local.m3u8"), []byte("#EXTM3U\n#EXTINF:2,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640)
+				_ = os.WriteFile(filepath.Join(opts.JobDir, "segments", "000000.ts"), []byte("ts"), 0o640)
+				return &hls.DownloadResult{DurationSeconds: 120, SegmentCount: 1}, nil
+			}}
+			mgrCfg.Remuxer = &testRemuxerStub{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+				if err := os.WriteFile(opts.OutputPath, mp4Sample, 0o640); err != nil {
+					return nil, err
+				}
+				_ = os.RemoveAll(opts.CleanupSegmentsDir)
+				return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: int64(len(mp4Sample)), SegmentsDeleted: true}, nil
+			}}
+			mgrCfg.Uploader = ytSvc
+			mgrCfg.PlaylistAdder = ytSvc
+			mgrCfg.StatusChecker = ytSvc
+			mgrCfg.Notifier = notifySvc
+
+			deps.YouTube = ytSvc
+			deps.Library = libStub
+			deps.Notify = notifySvc
+		},
+	})
+
+	store := env.store
+	owner := env.owner
+	jobMgr := env.jobs
+	jobMgr.Start(ctx)
+	t.Cleanup(func() {
+		_ = jobMgr.Stop(context.Background())
+		_ = notifySvc.Wait(context.Background())
+	})
+
+	// 3. Backend HTTP listener + simulated Cloudflare Tunnel HTTPS ReverseProxy.
+	backendSrv := env.newHTTPServer(t)
+	backendURL, _ := url.Parse(backendSrv.URL)
+
+	var cfClientIP atomic.Value
+	cfClientIP.Store("203.0.113.77")
+
+	rp := httputil.NewSingleHostReverseProxy(backendURL)
+	rp.FlushInterval = -1
+	origDirector := rp.Director
+	rp.Director = func(req *http.Request) {
+		origDirector(req)
+		ip := cfClientIP.Load().(string)
+		req.Header.Set("CF-Connecting-IP", ip)
+		req.Header.Add("X-Forwarded-For", ip)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("CF-Visitor", `{"scheme":"https"}`)
+	}
+	cfEdge := httptest.NewTLSServer(rp)
+	defer cfEdge.Close()
+
+	// Point YouTube BaseURL at cfEdge.URL? No, oauth2 redirect check only needs callback on cfEdge.URL.
+	jar, _ := cookiejar.New(nil)
+	client := cfEdge.Client()
+	client.Jar = jar
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	// Step A: Public PWA assets through Cloudflare edge.
+	for _, path := range []string{"/healthz", "/manifest.json", "/sw.js"} {
+		resp, err := client.Get(cfEdge.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s via CF edge: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d", path, resp.StatusCode)
+		}
+	}
+
+	// Step B: Rate-limiting per CF-Connecting-IP + Secure session cookie over simulated HTTPS tunnel.
+	for i := 0; i < 5; i++ {
+		cfClientIP.Store("198.51.100.10")
+		resp, err := client.PostForm(cfEdge.URL+"/login", url.Values{"username": {"owner"}, "password": {"wrong"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+	resp429, err := client.PostForm(cfEdge.URL+"/login", url.Values{"username": {"owner"}, "password": {"e2e-padel-password"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp429.Body.Close()
+	if resp429.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 6th login attempt for same CF-Connecting-IP, got %d", resp429.StatusCode)
+	}
+
+	// Different CF-Connecting-IP logs in cleanly and receives Secure + HttpOnly cookie.
+	cfClientIP.Store("203.0.113.77")
+	loginResp, err := client.PostForm(cfEdge.URL+"/login", url.Values{"username": {"owner"}, "password": {"e2e-padel-password"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login via CF edge expected 303, got %d", loginResp.StatusCode)
+	}
+	var sessionSecure bool
+	for _, c := range loginResp.Cookies() {
+		if c.Name == auth.SessionCookieName {
+			sessionSecure = c.Secure && c.HttpOnly
+		}
+	}
+	if !sessionSecure {
+		t.Fatal("expected Secure + HttpOnly session cookie behind Cloudflare Tunnel HTTPS headers")
+	}
+
+	// Step C: Save Svila credentials via /settings.
+	saveSettings := url.Values{
+		"svila_email":               {"player@svila.test"},
+		"svila_password":            {"svila-pass"},
+		"default_title_template":    {"padel {dd}.{mm}.{yyyy}"},
+		"default_description":       {"Match"},
+		"default_privacy":           {"unlisted"},
+		"default_playlist_id":       {"PL_E2E"},
+		"default_upload_enabled":    {"1"},
+		"youtube_testing_mode_warn": {"1"},
+		"push_youtube_mode":         {"playable"},
+		"mp4_retention_mode":        {"keep"},
+		"mp4_retention_days":        {"14"},
+		"min_free_disk_gb":          {"5"},
+		"download_concurrency":      {"16"},
+		"download_max_mbps":         {"700"},
+	}
+	setResp, err := client.PostForm(cfEdge.URL+"/settings", saveSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = setResp.Body.Close()
+	if setResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("settings POST expected 303, got %d", setResp.StatusCode)
+	}
+
+	// Step D: Subscribe Web Push and send test notification through proxy.
+	keyResp, err := client.Get(cfEdge.URL + "/api/push/vapid-public-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, _ := io.ReadAll(keyResp.Body)
+	_ = keyResp.Body.Close()
+	if keyResp.StatusCode != http.StatusOK || !strings.Contains(string(keyBytes), notifySvc.PublicKey()) {
+		t.Fatalf("unexpected vapid key response: %d %s", keyResp.StatusCode, string(keyBytes))
+	}
+
+	p256, authKey := generateWebPushKeysForTest(t)
+	subBody := fmt.Sprintf(`{"endpoint":%q,"keys":{"p256dh":%q,"auth":%q}}`, mockPush.URL+"/e2e-sub", p256, authKey)
+	subResp, err := client.Post(cfEdge.URL+"/api/push/subscribe", "application/json", strings.NewReader(subBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = subResp.Body.Close()
+	if subResp.StatusCode != http.StatusOK {
+		t.Fatalf("push subscribe expected 200, got %d", subResp.StatusCode)
+	}
+
+	testPushResp, err := client.Post(cfEdge.URL+"/api/push/test", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = testPushResp.Body.Close()
+	if testPushResp.StatusCode != http.StatusOK {
+		t.Fatalf("push test expected 200, got %d", testPushResp.StatusCode)
+	}
+
+	// Step E: Connect YouTube OAuth via proxy.
+	connResp, err := client.Post(cfEdge.URL+"/api/youtube/connect", "application/x-www-form-urlencoded", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = connResp.Body.Close()
+	locURL, err := url.Parse(connResp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbResp, err := client.Get(cfEdge.URL + "/api/youtube/callback?code=e2e-code&state=" + url.QueryEscape(locURL.Query().Get("state")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusSeeOther || !strings.Contains(cbResp.Header.Get("Location"), "yt=connected") {
+		t.Fatalf("youtube callback expected connected redirect, got %d %q", cbResp.StatusCode, cbResp.Header.Get("Location"))
+	}
+
+	// Step F: Open SSE /api/events stream through simulated Cloudflare Tunnel proxy.
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, cfEdge.URL+"/api/events", nil)
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK ||
+		!strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") ||
+		sseResp.Header.Get("Cache-Control") != "no-cache, no-transform" ||
+		sseResp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("unexpected SSE headers through proxy: status=%d headers=%+v", sseResp.StatusCode, sseResp.Header)
+	}
+
+	var sseMu sync.Mutex
+	var sseChunks strings.Builder
+	sseGotPing := make(chan struct{}, 1)
+	go func() {
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			sseMu.Lock()
+			sseChunks.WriteString(line)
+			sseChunks.WriteByte('\n')
+			sseMu.Unlock()
+			if strings.HasPrefix(line, "event: ping") {
+				select {
+				case sseGotPing <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-sseGotPing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial SSE ping through Cloudflare proxy")
+	}
+
+	// Step G: Browse /library and queue e2e_match_01 via one-tap POST /api/library/queue.
+	libResp, err := client.Get(cfEdge.URL + "/library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libHTML, _ := io.ReadAll(libResp.Body)
+	_ = libResp.Body.Close()
+	if libResp.StatusCode != http.StatusOK || !strings.Contains(string(libHTML), "Svila Club") {
+		t.Fatalf("expected /library to show Svila Club, got %d", libResp.StatusCode)
+	}
+
+	qReq, _ := http.NewRequest(http.MethodPost, cfEdge.URL+"/api/library/queue", strings.NewReader(url.Values{
+		"url":      {"https://app.svila.ai/videos/e2e_match_01"},
+		"video_id": {"e2e_match_01"},
+	}.Encode()))
+	qReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	qReq.Header.Set("HX-Request", "true")
+	qResp, err := client.Do(qReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = qResp.Body.Close()
+	if qResp.StatusCode != http.StatusCreated {
+		t.Fatalf("queue from library expected 201, got %d", qResp.StatusCode)
+	}
+
+	// Wait for e2e_match_01 to complete HD YouTube processing.
+	deadline := time.Now().Add(8 * time.Second)
+	var e2eJob db.Job
+	for time.Now().Before(deadline) {
+		list, _ := store.ListJobsByUserAndSvilaIDs(ctx, owner.ID, []string{"e2e_match_01"})
+		if len(list) == 1 {
+			e2eJob = list[0]
+			if e2eJob.Status == db.JobStatusCompleted || e2eJob.Status == db.JobStatusFailed {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if e2eJob.Status != db.JobStatusCompleted || e2eJob.YouTubeVideoID != "yt_e2e_vid_1" || !e2eJob.PlaylistAdded {
+		t.Fatalf("expected completed YouTube job with playlist added, got %+v", e2eJob)
+	}
+
+	// Wait briefly for SSE jobs-history transition & async Web Push completion.
+	time.Sleep(80 * time.Millisecond)
+	sseCancel()
+
+	sseMu.Lock()
+	sseText := sseChunks.String()
+	sseMu.Unlock()
+	if !strings.Contains(sseText, "event: jobs-active") || !strings.Contains(sseText, "event: jobs-history") {
+		t.Fatalf("expected jobs-active and jobs-history SSE events through proxy, got:\n%s", sseText)
+	}
+
+	// Step H: /library now displays "Already on YouTube" badge!
+	libAfterResp, err := client.Get(cfEdge.URL + "/library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libAfterHTML, _ := io.ReadAll(libAfterResp.Body)
+	_ = libAfterResp.Body.Close()
+	if !strings.Contains(string(libAfterHTML), "Already on YouTube") || !strings.Contains(string(libAfterHTML), "Watch on YouTube") {
+		t.Fatalf("expected Already on YouTube badge in /library after completion")
+	}
+
+	// Step I: HTTP Range MP4 streaming (206 Partial Content) + attachment download through proxy.
+	rangeReq, _ := http.NewRequest(http.MethodGet, cfEdge.URL+"/api/jobs/"+e2eJob.ID+"/video", nil)
+	rangeReq.Header.Set("Range", "bytes=0-5")
+	rangeResp, err := client.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBytes, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent || string(rangeBytes) != "012345" {
+		t.Fatalf("expected 206 Partial Content '012345', got %d %q", rangeResp.StatusCode, string(rangeBytes))
+	}
+
+	dlResp, err := client.Get(cfEdge.URL + "/api/jobs/" + e2eJob.ID + "/video?download=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK || !strings.Contains(dlResp.Header.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected attachment download headers, got %d %q", dlResp.StatusCode, dlResp.Header.Get("Content-Disposition"))
+	}
+
+	// Step J: Trigger download-only job, failed job, day-6 expiry warning, and invalid_grant alert pushes.
+	dlJob, err := jobMgr.Submit(ctx, owner.ID, jobs.CreateJobInput{
+		URL:              "https://app.svila.ai/videos/e2e_dl_02",
+		UploadEnabled:    false,
+		HasUploadEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failJob, err := jobMgr.Submit(ctx, owner.ID, jobs.CreateJobInput{
+		URL: "https://app.svila.ai/videos/e2e_fail_03",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline2) {
+		g1, _ := store.GetJob(ctx, dlJob.ID)
+		g2, _ := store.GetJob(ctx, failJob.ID)
+		if g1.Status == db.JobStatusCompleted && g2.Status == db.JobStatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Day-6 Testing-mode expiry warning push.
+	clockNs.Store(baseNow.Add(6*24*time.Hour + time.Hour).UnixNano())
+	warned, err := notifySvc.CheckYouTubeExpiryWarnings(ctx)
+	if err != nil || warned != 1 {
+		t.Fatalf("expected 1 expiry warning push at day 6, got warned=%d err=%v", warned, err)
+	}
+
+	// invalid_grant push via OnAuthInvalid callback.
+	notifySvc.NotifyYouTubeAuthExpiredAsync(owner.ID)
+
+	if err := jobMgr.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := notifySvc.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	pushMu.Lock()
+	defer pushMu.Unlock()
+	// Expected pushes:
+	// 1. Test notification
+	// 2. YouTube playable (1 push only in default 'playable' mode — no double buzz on HD!)
+	// 3. Download-only ready
+	// 4. Transfer failed
+	// 5. Day-6 Testing-mode expiry warning
+	// 6. invalid_grant alert
+	if pushedCount != 6 {
+		t.Fatalf("expected 6 total Web Push deliveries across full E2E suite, got %d (%v)", pushedCount, pushRequests)
 	}
 }
 
