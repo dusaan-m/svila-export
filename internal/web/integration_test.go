@@ -2,7 +2,11 @@ package web
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dusaan-m/svila-export/internal/config"
+	"github.com/dusaan-m/svila-export/internal/crypto"
 	"github.com/dusaan-m/svila-export/internal/db"
 	"github.com/dusaan-m/svila-export/internal/jobs"
+	"github.com/dusaan-m/svila-export/internal/notify"
 	"github.com/dusaan-m/svila-export/internal/svila"
 )
 
@@ -24,6 +31,20 @@ type testLibraryStub struct {
 func (l *testLibraryStub) ListRecordings(ctx context.Context, creds svila.Credentials, opts svila.LibraryListOptions) (*svila.LibraryResult, error) {
 	l.calls.Add(1)
 	return l.fn(ctx, creds, opts)
+}
+
+func generateWebPushKeysForTest(t *testing.T) (p256dh, authKey string) {
+	t.Helper()
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey P256: %v", err)
+	}
+	rawAuth := make([]byte, 16)
+	if _, err := rand.Read(rawAuth); err != nil {
+		t.Fatalf("rand auth: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		base64.RawURLEncoding.EncodeToString(rawAuth)
 }
 
 func TestLibraryBrowserBadgesCachingAndQueue(t *testing.T) {
@@ -391,6 +412,155 @@ func TestLibraryBrowserBadgesCachingAndQueue(t *testing.T) {
 	srv.ServeHTTP(recErrAPI, reqErrAPI)
 	if recErrAPI.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 from /api/library on Firestore error, got %d", recErrAPI.Code)
+	}
+}
+
+func TestWebPushEndpointsAndTestDelivery(t *testing.T) {
+	ctx := context.Background()
+
+	var pushStatus atomic.Int32
+	pushStatus.Store(http.StatusCreated)
+	var pushHits atomic.Int32
+
+	mockPush := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushHits.Add(1)
+		w.WriteHeader(int(pushStatus.Load()))
+	}))
+	defer mockPush.Close()
+
+	var notifySvc *notify.Service
+	env := newTestEnvWith(t, testEnvOptions{
+		configureConfig: func(cfg *config.Config) {
+			cfg.BaseURL = "https://svila.example.com"
+		},
+		setup: func(env *testEnv, _ *jobs.ManagerConfig, deps *Dependencies) {
+			notifySvc = notify.NewService(notify.ServiceOptions{
+				Store:      env.store,
+				Sealer:     env.sealer,
+				BaseURL:    env.cfg.BaseURL,
+				HTTPClient: mockPush.Client(),
+			})
+			deps.Notify = notifySvc
+		},
+	})
+	store := env.store
+	owner := env.owner
+	srv := env.server
+
+	otherHash, _ := crypto.HashPassword("other-password")
+	otherUser, _ := store.CreateUser(ctx, "other", otherHash, false)
+
+	ownerCookie := env.loginCookie(t, "owner", "correct-padel-password")
+	otherCookie := env.loginCookie(t, otherUser.Username, "other-password")
+
+	// Before EnsureVAPIDKeys -> 503 on vapid-public-key and test.
+	reqKeyUninit := httptest.NewRequest(http.MethodGet, "/api/push/vapid-public-key", nil)
+	reqKeyUninit.AddCookie(ownerCookie)
+	recKeyUninit := httptest.NewRecorder()
+	srv.ServeHTTP(recKeyUninit, reqKeyUninit)
+	if recKeyUninit.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 before VAPID init, got %d", recKeyUninit.Code)
+	}
+
+	if err := notifySvc.EnsureVAPIDKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	reqKey := httptest.NewRequest(http.MethodGet, "/api/push/vapid-public-key", nil)
+	reqKey.AddCookie(ownerCookie)
+	recKey := httptest.NewRecorder()
+	srv.ServeHTTP(recKey, reqKey)
+	if recKey.Code != http.StatusOK || !strings.Contains(recKey.Body.String(), notifySvc.PublicKey()) {
+		t.Fatalf("expected 200 publicKey, got %d %s", recKey.Code, recKey.Body.String())
+	}
+
+	// Test push with 0 subscriptions returns 409.
+	reqTestEmpty := httptest.NewRequest(http.MethodPost, "/api/push/test", nil)
+	reqTestEmpty.AddCookie(ownerCookie)
+	recTestEmpty := httptest.NewRecorder()
+	srv.ServeHTTP(recTestEmpty, reqTestEmpty)
+	if recTestEmpty.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when unsubscribed, got %d", recTestEmpty.Code)
+	}
+
+	// Subscribe validation errors.
+	p256, authKey := generateWebPushKeysForTest(t)
+	badSubReq := httptest.NewRequest(http.MethodPost, "/api/push/subscribe", strings.NewReader(`{"endpoint":"http://insecure.example/ep","keys":{"p256dh":"`+p256+`","auth":"`+authKey+`"}}`))
+	badSubReq.AddCookie(ownerCookie)
+	badSubReq.Header.Set("Content-Type", "application/json")
+	badSubRec := httptest.NewRecorder()
+	srv.ServeHTTP(badSubRec, badSubReq)
+	if badSubRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-HTTPS push endpoint, got %d", badSubRec.Code)
+	}
+
+	missingKeyReq := httptest.NewRequest(http.MethodPost, "/api/push/subscribe", strings.NewReader(`{"endpoint":"`+mockPush.URL+`/sub1"}`))
+	missingKeyReq.AddCookie(ownerCookie)
+	missingKeyReq.Header.Set("Content-Type", "application/json")
+	missingKeyRec := httptest.NewRecorder()
+	srv.ServeHTTP(missingKeyRec, missingKeyReq)
+	if missingKeyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing push keys, got %d", missingKeyRec.Code)
+	}
+
+	// Valid subscribe -> 200, then test push -> 200.
+	subPayload := fmt.Sprintf(`{"endpoint":%q,"keys":{"p256dh":%q,"auth":%q}}`, mockPush.URL+"/sub1", p256, authKey)
+	subReq := httptest.NewRequest(http.MethodPost, "/api/push/subscribe", strings.NewReader(subPayload))
+	subReq.AddCookie(ownerCookie)
+	subReq.Header.Set("Content-Type", "application/json")
+	subRec := httptest.NewRecorder()
+	srv.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusOK || !strings.Contains(subRec.Body.String(), `"count":1`) {
+		t.Fatalf("expected 200 count:1 on subscribe, got %d %s", subRec.Code, subRec.Body.String())
+	}
+
+	testReq := httptest.NewRequest(http.MethodPost, "/api/push/test", nil)
+	testReq.AddCookie(ownerCookie)
+	testRec := httptest.NewRecorder()
+	srv.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusOK || !strings.Contains(testRec.Body.String(), `"sent":1`) || pushHits.Load() != 1 {
+		t.Fatalf("expected 200 sent:1 on test push, got %d %s hits=%d", testRec.Code, testRec.Body.String(), pushHits.Load())
+	}
+
+	// Cross-user unsubscribe cannot delete owner's subscription.
+	unsubOther := httptest.NewRequest(http.MethodPost, "/api/push/unsubscribe", strings.NewReader(fmt.Sprintf(`{"endpoint":%q}`, mockPush.URL+"/sub1")))
+	unsubOther.AddCookie(otherCookie)
+	unsubOther.Header.Set("Content-Type", "application/json")
+	unsubOtherRec := httptest.NewRecorder()
+	srv.ServeHTTP(unsubOtherRec, unsubOther)
+	if unsubOtherRec.Code != http.StatusOK || !strings.Contains(unsubOtherRec.Body.String(), `"removed":false`) {
+		t.Fatalf("expected removed:false for cross-user unsubscribe, got %d %s", unsubOtherRec.Code, unsubOtherRec.Body.String())
+	}
+
+	// 410 Gone prunes subscription and returns 409 advising user to re-enable.
+	pushStatus.Store(http.StatusGone)
+	testGoneReq := httptest.NewRequest(http.MethodPost, "/api/push/test", nil)
+	testGoneReq.AddCookie(ownerCookie)
+	testGoneRec := httptest.NewRecorder()
+	srv.ServeHTTP(testGoneRec, testGoneReq)
+	if testGoneRec.Code != http.StatusConflict || !strings.Contains(testGoneRec.Body.String(), `"removed":1`) {
+		t.Fatalf("expected 409 removed:1 after 410 Gone, got %d %s", testGoneRec.Code, testGoneRec.Body.String())
+	}
+	cnt, _ := store.CountPushSubscriptionsByUser(ctx, owner.ID)
+	if cnt != 0 {
+		t.Fatalf("expected stale subscription deleted, count=%d", cnt)
+	}
+
+	// Flat subscribe payload + DELETE /api/push/subscribe.
+	flatSub := fmt.Sprintf(`{"endpoint":%q,"p256dh":%q,"auth":%q}`, mockPush.URL+"/sub2", p256, authKey)
+	flatReq := httptest.NewRequest(http.MethodPost, "/api/push/subscribe", strings.NewReader(flatSub))
+	flatReq.AddCookie(ownerCookie)
+	flatReq.Header.Set("Content-Type", "application/json")
+	if rec := httptest.NewRecorder(); func() int { srv.ServeHTTP(rec, flatReq); return rec.Code }() != http.StatusOK {
+		t.Fatal("expected 200 on flat push subscribe")
+	}
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/push/subscribe?endpoint="+url.QueryEscape(mockPush.URL+"/sub2"), nil)
+	delReq.AddCookie(ownerCookie)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"removed":true`) || !strings.Contains(delRec.Body.String(), `"count":0`) {
+		t.Fatalf("expected 200 removed:true count:0 on DELETE /api/push/subscribe, got %d %s", delRec.Code, delRec.Body.String())
 	}
 }
 

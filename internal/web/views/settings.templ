@@ -260,8 +260,8 @@ templ SettingsPage(data SettingsData) {
 			<section id="youtube-notifications" class="card">
 				<div class="card-header">
 					<div>
-						<h2 class="card-title">YouTube</h2>
-						<p class="card-subtitle">OAuth2 connection (youtube.force-ssl) for uploads &amp; playlists.</p>
+						<h2 class="card-title">YouTube &amp; Notifications</h2>
+						<p class="card-subtitle">OAuth2 connection (youtube.force-ssl) for uploads &amp; playlists, plus Web Push alerts.</p>
 					</div>
 					if data.YouTube.AuthExpired {
 						<span class="chip chip-red">
@@ -340,6 +340,51 @@ templ SettingsPage(data SettingsData) {
 							checked?={ data.Settings.YouTubeTestingModeWarn }
 						/>
 					</label>
+					<div
+						id="push-settings"
+						class="stack push-settings-box"
+						data-vapid-public-key={ data.Push.VAPIDPublicKey }
+						data-subscription-count={ fmt.Sprintf("%d", data.Push.SubscriptionCount) }
+					>
+						<label class="toggle-row">
+							<span class="toggle-copy">
+								<span class="toggle-title">Enable Notifications</span>
+								<span id="push-status-text" class="field-hint">
+									if data.Push.Ready {
+										{ fmt.Sprintf("Web Push ready · %d device(s) subscribed", data.Push.SubscriptionCount) }
+									} else {
+										Web Push keys unavailable
+									}
+								</span>
+							</span>
+							<input
+								id="push-enable-toggle"
+								class="toggle-switch"
+								type="checkbox"
+								disabled?={ !data.Push.Ready }
+							/>
+						</label>
+						<div class="push-actions-row">
+							<button
+								id="push-test-btn"
+								type="button"
+								class="btn btn-secondary btn-compact"
+								disabled?={ !data.Push.Ready }
+							>Send test notification</button>
+							<span id="push-device-count" class="field-hint tabular-nums">
+								{ fmt.Sprintf("%d registered device(s)", data.Push.SubscriptionCount) }
+							</span>
+						</div>
+						<div id="push-feedback"></div>
+					</div>
+					<div class="field">
+						<label for="push_youtube_mode">YouTube completion push alert</label>
+						<select id="push_youtube_mode" name="push_youtube_mode">
+							<option value="playable" selected?={ data.Settings.PushYouTubeMode == "playable" }>When playable (SD)</option>
+							<option value="hd_ready" selected?={ data.Settings.PushYouTubeMode == "hd_ready" }>When HD ready</option>
+							<option value="both" selected?={ data.Settings.PushYouTubeMode == "both" }>Both SD and HD ready</option>
+						</select>
+					</div>
 				</div>
 			</section>
 			<div class="actions-end">

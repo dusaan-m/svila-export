@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/dusaan-m/svila-export/internal/ffmpeg"
 	"github.com/dusaan-m/svila-export/internal/hls"
 	"github.com/dusaan-m/svila-export/internal/jobs"
+	"github.com/dusaan-m/svila-export/internal/notify"
 	"github.com/dusaan-m/svila-export/internal/sse"
 	"github.com/dusaan-m/svila-export/internal/svila"
 	"github.com/dusaan-m/svila-export/internal/web"
@@ -135,6 +137,16 @@ func runServe(args []string, logger *slog.Logger) error {
 	hlsDownloader := hls.NewDownloader(nil)
 	ffmpegRunner := ffmpeg.NewRunner(cfg.FFmpegPath)
 
+	notifySvc := notify.NewService(notify.ServiceOptions{
+		Store:   store,
+		Sealer:  sealer,
+		BaseURL: cfg.BaseURL,
+		Logger:  logger,
+	})
+	if err := notifySvc.EnsureVAPIDKeys(ctx); err != nil {
+		return fmt.Errorf("initialize web push VAPID keys: %w", err)
+	}
+
 	ytService := youtube.NewService(youtube.ServiceOptions{
 		ClientID:     cfg.YouTubeClientID,
 		ClientSecret: cfg.YouTubeClientSecret,
@@ -142,6 +154,9 @@ func runServe(args []string, logger *slog.Logger) error {
 		Store:        store,
 		Sealer:       sealer,
 		Logger:       logger,
+		OnAuthInvalid: func(userID string, _ error) {
+			notifySvc.NotifyYouTubeAuthExpiredAsync(userID)
+		},
 	})
 	jobManager := jobs.NewManager(jobs.ManagerConfig{
 		Store:         store,
@@ -154,6 +169,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		Uploader:      ytService,
 		PlaylistAdder: ytService,
 		StatusChecker: ytService,
+		Notifier:      notifySvc,
 		Logger:        logger,
 	})
 
@@ -167,6 +183,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		Jobs:     jobManager,
 		YouTube:  ytService,
 		Library:  svilaClient,
+		Notify:   notifySvc,
 		SSE:      sseHub,
 		Logger:   logger,
 	})
@@ -188,6 +205,13 @@ func runServe(args []string, logger *slog.Logger) error {
 	}
 
 	jobManager.Start(ctx)
+
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		runYouTubeExpiryWatcher(ctx, notifySvc, logger)
+	}()
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr(),
@@ -211,6 +235,10 @@ func runServe(args []string, logger *slog.Logger) error {
 		if err := jobManager.Stop(drainCtx); err != nil && warnIncomplete {
 			logger.Warn("job worker stop incomplete", "err", err)
 		}
+		bgWG.Wait()
+		if err := notifySvc.Wait(drainCtx); err != nil && warnIncomplete {
+			logger.Warn("web push notification drain incomplete", "err", err)
+		}
 	}
 
 	select {
@@ -231,6 +259,26 @@ func runServe(args []string, logger *slog.Logger) error {
 		}
 		drain(shutdownCtx, true)
 		return <-errCh
+	}
+}
+
+func runYouTubeExpiryWatcher(ctx context.Context, notifySvc *notify.Service, logger *slog.Logger) {
+	if _, err := notifySvc.CheckYouTubeExpiryWarnings(ctx); err != nil && ctx.Err() == nil {
+		logger.Warn("initial youtube expiry warning check failed", "err", err)
+	}
+
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := notifySvc.CheckYouTubeExpiryWarnings(ctx); err != nil && ctx.Err() == nil {
+				logger.Warn("periodic youtube expiry warning check failed", "err", err)
+			}
+		}
 	}
 }
 

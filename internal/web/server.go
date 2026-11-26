@@ -22,6 +22,7 @@ import (
 	"github.com/dusaan-m/svila-export/internal/crypto"
 	"github.com/dusaan-m/svila-export/internal/db"
 	"github.com/dusaan-m/svila-export/internal/jobs"
+	"github.com/dusaan-m/svila-export/internal/notify"
 	"github.com/dusaan-m/svila-export/internal/sse"
 	"github.com/dusaan-m/svila-export/internal/svila"
 	"github.com/dusaan-m/svila-export/internal/web/views"
@@ -40,6 +41,7 @@ type Dependencies struct {
 	Jobs     *jobs.Manager
 	YouTube  *youtube.Service
 	Library  svila.LibraryProvider
+	Notify   *notify.Service
 	SSE      *sse.Hub
 	Logger   *slog.Logger
 	Now      func() time.Time
@@ -55,6 +57,7 @@ type Server struct {
 	jobs          *jobs.Manager
 	youtube       *youtube.Service
 	library       svila.LibraryProvider
+	notify        *notify.Service
 	sse           *sse.Hub
 	logger        *slog.Logger
 	now           func() time.Time
@@ -105,6 +108,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		jobs:          deps.Jobs,
 		youtube:       deps.YouTube,
 		library:       deps.Library,
+		notify:        deps.Notify,
 		sse:           deps.SSE,
 		logger:        deps.Logger,
 		now:           nowFn,
@@ -151,6 +155,12 @@ func (s *Server) routes() chi.Router {
 		authed.Get("/settings", s.handleSettingsGet)
 		authed.Post("/settings", s.handleSettingsPost)
 		authed.Post("/logout", s.handleLogout)
+
+		authed.Get("/api/push/vapid-public-key", s.handlePushVAPIDPublicKey)
+		authed.Post("/api/push/subscribe", s.handlePushSubscribe)
+		authed.Post("/api/push/unsubscribe", s.handlePushUnsubscribe)
+		authed.Delete("/api/push/subscribe", s.handlePushUnsubscribe)
+		authed.Post("/api/push/test", s.handlePushTest)
 
 		authed.Get("/api/events", s.handleEvents)
 		authed.Get("/partials/jobs", s.handleJobsPartial)
@@ -539,6 +549,7 @@ func (s *Server) renderSettings(
 	}
 	playlists, plErr := s.loadPlaylistOptions(r.Context(), user.ID, settings, true)
 	ytView := s.buildYouTubeStatusView(settings)
+	pushView := s.buildPushSettingsView(r.Context(), user.ID)
 	s.renderTempl(w, r, status, views.SettingsPage(views.SettingsData{
 		Meta:             s.buildPageMeta("Settings", "settings", user, settings),
 		User:             *user,
@@ -552,6 +563,7 @@ func (s *Server) renderSettings(
 		YouTubeFlashMsg:  ytFlashMsg,
 		Playlists:        playlists,
 		PlaylistError:    plErr,
+		Push:             pushView,
 	}))
 }
 

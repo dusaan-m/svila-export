@@ -116,6 +116,156 @@
       }
     }
   });
+
+  const initPushSettings = () => {
+    const pushRoot = document.getElementById("push-settings");
+    if (!pushRoot) return;
+
+    const toggle = document.getElementById("push-enable-toggle");
+    const statusText = document.getElementById("push-status-text");
+    const deviceCount = document.getElementById("push-device-count");
+    const testBtn = document.getElementById("push-test-btn");
+    const feedback = document.getElementById("push-feedback");
+    const vapidKey = (pushRoot.dataset.vapidPublicKey || "").trim();
+
+    const updateDeviceCount = (count) => {
+      if (deviceCount && typeof count === "number" && Number.isFinite(count)) {
+        deviceCount.textContent = count + " registered device(s)";
+      }
+    };
+
+    const showFeedback = (tone, message) => {
+      if (!feedback) return;
+      feedback.innerHTML = "";
+      const box = document.createElement("div");
+      box.className = "alert alert-" + tone;
+      box.setAttribute("role", "status");
+      box.textContent = message;
+      feedback.appendChild(box);
+    };
+
+    const urlBase64ToUint8Array = (base64String) => {
+      const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+      const rawData = window.atob(base64);
+      const output = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; i++) {
+        output[i] = rawData.charCodeAt(i);
+      }
+      return output;
+    };
+
+    const supported =
+      "serviceWorker" in navigator &&
+      "PushManager" in window &&
+      "Notification" in window &&
+      window.isSecureContext;
+
+    if (!supported || !vapidKey) {
+      if (toggle) toggle.disabled = true;
+      if (statusText && !supported) {
+        statusText.textContent = "Web Push requires HTTPS (or installed mobile PWA).";
+      }
+    } else if (toggle) {
+      navigator.serviceWorker.ready
+        .then(async (reg) => {
+          const sub = await reg.pushManager.getSubscription();
+          if (Notification.permission === "denied") {
+            toggle.checked = false;
+            if (statusText) statusText.textContent = "Notifications blocked in browser settings.";
+          } else if (sub) {
+            toggle.checked = true;
+            if (statusText) statusText.textContent = "Notifications enabled on this device.";
+          } else {
+            toggle.checked = false;
+          }
+        })
+        .catch(() => {});
+
+      toggle.addEventListener("change", async () => {
+        toggle.disabled = true;
+        try {
+          if (toggle.checked) {
+            let perm = Notification.permission;
+            if (perm === "default") {
+              perm = await Notification.requestPermission();
+            }
+            if (perm !== "granted") {
+              toggle.checked = false;
+              showFeedback("amber", "Notification permission was not granted by the browser.");
+              return;
+            }
+
+            const reg = await navigator.serviceWorker.ready;
+            let sub = await reg.pushManager.getSubscription();
+            if (!sub) {
+              sub = await reg.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: urlBase64ToUint8Array(vapidKey),
+              });
+            }
+
+            const res = await fetch("/api/push/subscribe", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              body: JSON.stringify(sub.toJSON()),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              throw new Error(data.error || "Failed to save push subscription.");
+            }
+            updateDeviceCount(data.count);
+            if (statusText) statusText.textContent = "Notifications enabled on this device.";
+            showFeedback("emerald", "Push notifications enabled for this device.");
+          } else {
+            const reg = await navigator.serviceWorker.ready;
+            const sub = await reg.pushManager.getSubscription();
+            if (sub) {
+              const res = await fetch("/api/push/unsubscribe", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Accept: "application/json" },
+                body: JSON.stringify({ endpoint: sub.endpoint }),
+              });
+              const data = await res.json().catch(() => ({}));
+              updateDeviceCount(data.count);
+              await sub.unsubscribe();
+            }
+            if (statusText) statusText.textContent = "Notifications disabled on this device.";
+            showFeedback("amber", "Push notifications disabled for this device.");
+          }
+        } catch (err) {
+          toggle.checked = !toggle.checked;
+          showFeedback("red", (err && err.message) || "Could not update push subscription.");
+        } finally {
+          toggle.disabled = false;
+        }
+      });
+    }
+
+    if (testBtn) {
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        try {
+          const res = await fetch("/api/push/test", {
+            method: "POST",
+            headers: { Accept: "application/json" },
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showFeedback(res.status === 409 ? "amber" : "red", data.error || "Failed to send test notification.");
+            return;
+          }
+          showFeedback("emerald", "Test push sent to " + (data.sent || 1) + " device(s).");
+        } catch (_) {
+          showFeedback("red", "Network error sending test notification.");
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+    }
+  };
+  initPushSettings();
+
   // Mobile SSE Watchdog & safe swap guard (protects active <video> playback and focused edit forms).
   const liveRoot = document.getElementById("transfers-live");
   if (!liveRoot) return;
