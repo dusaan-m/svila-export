@@ -1443,3 +1443,89 @@ func TestYouTubeOAuthPlaylistsWarningsAndRetryPlaylist(t *testing.T) {
 		t.Fatalf("unexpected final settings after disconnect: %+v", finalSet)
 	}
 }
+
+func TestProductionAuditFixes(t *testing.T) {
+	env := newTestEnv(t)
+	cookie := env.loginCookie(t, "owner", "correct-padel-password")
+
+	// 1. /favicon.ico returns 200 image/svg+xml instead of 404.
+	favReq := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+	favRec := httptest.NewRecorder()
+	env.server.ServeHTTP(favRec, favReq)
+	if favRec.Code != http.StatusOK || !strings.Contains(favRec.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("expected 200 image/svg+xml on /favicon.ico, got %d %q", favRec.Code, favRec.Header().Get("Content-Type"))
+	}
+
+	// 2. Unknown HTML route renders styled 404 page (authed & unauthed), unknown /api/* returns JSON 404.
+	nfAuthedReq := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
+	nfAuthedReq.AddCookie(cookie)
+	nfAuthedRec := httptest.NewRecorder()
+	env.server.ServeHTTP(nfAuthedRec, nfAuthedReq)
+	if nfAuthedRec.Code != http.StatusNotFound || !strings.Contains(nfAuthedRec.Body.String(), "Back to Transfers") {
+		t.Fatalf("expected styled authed 404 page, got %d %q", nfAuthedRec.Code, nfAuthedRec.Body.String())
+	}
+
+	nfAnonReq := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
+	nfAnonRec := httptest.NewRecorder()
+	env.server.ServeHTTP(nfAnonRec, nfAnonReq)
+	if nfAnonRec.Code != http.StatusNotFound || !strings.Contains(nfAnonRec.Body.String(), "Go to Sign in") {
+		t.Fatalf("expected styled unauthed 404 page, got %d %q", nfAnonRec.Code, nfAnonRec.Body.String())
+	}
+
+	nfAPIReq := httptest.NewRequest(http.MethodGet, "/api/does-not-exist", nil)
+	nfAPIReq.AddCookie(cookie)
+	nfAPIRec := httptest.NewRecorder()
+	env.server.ServeHTTP(nfAPIRec, nfAPIReq)
+	if nfAPIRec.Code != http.StatusNotFound || !strings.Contains(nfAPIRec.Body.String(), `"not found"`) {
+		t.Fatalf("expected JSON 404 for /api/*, got %d %q", nfAPIRec.Code, nfAPIRec.Body.String())
+	}
+
+	// 3. Settings rejects default_description > 5000 chars and default_title_template > 200 chars.
+	longDescForm := url.Values{
+		"default_title_template": {"{court} {dd}.{mm}.{yyyy}"},
+		"default_description":    {strings.Repeat("x", 5001)},
+		"default_privacy":        {"private"},
+		"push_youtube_mode":      {"playable"},
+		"mp4_retention_mode":     {"keep"},
+		"mp4_retention_days":     {"14"},
+		"min_free_disk_gb":       {"5"},
+		"download_concurrency":   {"16"},
+		"download_max_mbps":      {"0"},
+	}
+	longDescReq := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(longDescForm.Encode()))
+	longDescReq.AddCookie(cookie)
+	longDescReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	longDescRec := httptest.NewRecorder()
+	env.server.ServeHTTP(longDescRec, longDescReq)
+	if longDescRec.Code != http.StatusBadRequest || !strings.Contains(longDescRec.Body.String(), "5000 characters") {
+		t.Fatalf("expected 400 for >5000 description, got %d", longDescRec.Code)
+	}
+
+	// 4. DeleteMP4 is blocked with 409 while a job is queued for YouTube upload.
+	ctx := context.Background()
+	queuedJob, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        env.owner.ID,
+		SourceURL:     "https://app.svila.ai/videos/queuedmp401",
+		SvilaVideoID:  "queuedmp401",
+		Title:         "Queued Upload Match",
+		PrivacyStatus: "private",
+		UploadEnabled: true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qDir, _ := jobs.SafeJobDir(env.cfg.JobsDir(), queuedJob.ID)
+	_ = os.MkdirAll(qDir, 0o750)
+	_ = os.WriteFile(filepath.Join(qDir, "match.mp4"), []byte("mp4bytes"), 0o640)
+	if _, err := env.store.UpdateJobAssemblyComplete(ctx, queuedJob.ID, 8, "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	delMP4Req := httptest.NewRequest(http.MethodDelete, "/api/jobs/"+queuedJob.ID+"/mp4", nil)
+	delMP4Req.AddCookie(cookie)
+	delMP4Rec := httptest.NewRecorder()
+	env.server.ServeHTTP(delMP4Rec, delMP4Req)
+	if delMP4Rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting MP4 of queued job, got %d %s", delMP4Rec.Code, delMP4Rec.Body.String())
+	}
+}

@@ -1,0 +1,31 @@
+package views
+
+templ NotFoundPage(authed bool, meta PageMeta) {
+	if authed {
+		@AppShell(meta) {
+			<section class="card empty-state" style="padding: 36px 20px;">
+				<strong style="font-size: 1.05rem;">Page not found</strong>
+				<p class="card-subtitle" style="margin: 6px 0 18px;">The page you requested does not exist or may have moved.</p>
+				<div class="job-actions" style="justify-content: center;">
+					<a class="btn btn-primary" href="/">Back to Transfers</a>
+					<a class="btn btn-secondary" href="/library">Open Library</a>
+				</div>
+			</section>
+		}
+	} else {
+		@Document("Page not found · Svila Export", false) {
+			<main class="auth-wrap">
+				<section class="card auth-card" style="text-align: center;">
+					<div class="auth-brand">
+						<img src="/static/icons/icon.svg" alt="" width="44" height="44"/>
+						<div>
+							<h1>Page not found</h1>
+							<p>The page you requested does not exist.</p>
+						</div>
+					</div>
+					<a class="btn btn-primary btn-full" href="/login">Go to Sign in</a>
+				</section>
+			</main>
+		}
+	}
+}

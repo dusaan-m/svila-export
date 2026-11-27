@@ -135,9 +135,12 @@ func (s *Server) routes() chi.Router {
 
 	// Public operational & PWA install assets
 	r.Get("/healthz", s.handleHealthz)
+	r.Get("/favicon.ico", s.serveEmbeddedFile("static/icons/favicon.svg", "image/svg+xml", "public, max-age=3600"))
 	r.Get("/manifest.json", s.serveEmbeddedFile("static/manifest.json", "application/manifest+json; charset=utf-8", "no-cache"))
 	r.Get("/sw.js", s.handleServiceWorker)
 	r.Get("/static/*", s.handleStatic)
+
+	r.NotFound(s.handleNotFound)
 
 	// Public login routes
 	r.Get("/login", s.handleLoginGet)
@@ -224,6 +227,22 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(r.URL.Path, "/api/") || prefersJSON(r) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if user, err := s.sessions.AuthenticateRequest(r); err == nil && user != nil {
+		settings, sErr := s.store.GetUserSettings(r.Context(), user.ID)
+		if sErr == nil && settings != nil {
+			s.renderTempl(w, r, http.StatusNotFound, views.NotFoundPage(true, s.buildPageMeta("Not found", "", user, settings)))
+			return
+		}
+	}
+	s.renderTempl(w, r, http.StatusNotFound, views.NotFoundPage(false, views.PageMeta{Title: "Not found"}))
 }
 
 func (s *Server) serveEmbeddedFile(embeddedPath, contentType, cacheControl string) http.HandlerFunc {
@@ -445,7 +464,15 @@ func (s *Server) applySettingsForm(r *http.Request, settings *db.UserSettings) (
 	if titleTpl == "" {
 		return false, "Default title template cannot be empty.", nil
 	}
+	if len(titleTpl) > 200 {
+		return false, "Default title template must be 200 characters or fewer.", nil
+	}
+
 	defaultDesc := r.FormValue("default_description")
+	if len(defaultDesc) > 5000 {
+		return false, "Default description must be 5000 characters or fewer.", nil
+	}
+
 	privacy := r.FormValue("default_privacy")
 	switch privacy {
 	case "private", "unlisted", "public":
