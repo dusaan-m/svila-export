@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+	yt "google.golang.org/api/youtube/v3"
 
 	"github.com/dusaan-m/svila-export/internal/auth"
 	"github.com/dusaan-m/svila-export/internal/config"
@@ -631,5 +632,74 @@ func TestResumableMultiChunkUploadPlaylistsAndMonitor(t *testing.T) {
 	stEnd, _ := h.store.GetUserSettings(ctx, h.user.ID)
 	if len(stEnd.YouTubeTokensEnc) != 0 || stEnd.DefaultPlaylistID != "PL_KEEP_ME" {
 		t.Fatalf("expected tokens cleared and default_playlist_id preserved, got %+v", stEnd)
+	}
+}
+
+func TestParseYouTubeVideoProcessingHDReadyRequiresCompletion(t *testing.T) {
+	checkedAt := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name             string
+		definition       string
+		uploadStatus     string
+		processingStatus string
+		wantPlayable     bool
+		wantHDReady      bool
+	}{
+		{
+			name:             "hd definition while still processing and uploaded",
+			definition:       "hd",
+			uploadStatus:     "uploaded",
+			processingStatus: "processing",
+			wantPlayable:     true,
+			wantHDReady:      false,
+		},
+		{
+			name:             "hd definition after processing succeeded",
+			definition:       "hd",
+			uploadStatus:     "uploaded",
+			processingStatus: "succeeded",
+			wantPlayable:     true,
+			wantHDReady:      true,
+		},
+		{
+			name:             "hd definition when upload status is processed",
+			definition:       "hd",
+			uploadStatus:     "processed",
+			processingStatus: "processing",
+			wantPlayable:     true,
+			wantHDReady:      true,
+		},
+		{
+			name:             "sd definition when upload status is processed",
+			definition:       "sd",
+			uploadStatus:     "processed",
+			processingStatus: "processing",
+			wantPlayable:     true,
+			wantHDReady:      false,
+		},
+		{
+			name:             "empty definition while uploaded and processing",
+			definition:       "",
+			uploadStatus:     "uploaded",
+			processingStatus: "processing",
+			wantPlayable:     false,
+			wantHDReady:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			item := &yt.Video{
+				Status:            &yt.VideoStatus{UploadStatus: tc.uploadStatus},
+				ContentDetails:    &yt.VideoContentDetails{Definition: tc.definition},
+				ProcessingDetails: &yt.VideoProcessingDetails{ProcessingStatus: tc.processingStatus},
+			}
+			got := parseYouTubeVideoProcessing(item, checkedAt)
+			if got.Playable != tc.wantPlayable || got.HDReady != tc.wantHDReady {
+				t.Fatalf("parseYouTubeVideoProcessing() Playable=%v HDReady=%v, want Playable=%v HDReady=%v (%+v)",
+					got.Playable, got.HDReady, tc.wantPlayable, tc.wantHDReady, got)
+			}
+		})
 	}
 }
