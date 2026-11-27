@@ -1,6 +1,6 @@
 # Svila Export
 
-Self-hosted Go web application for browsing Svila recordings, remuxing HLS streams into MP4s with `ffmpeg`, and uploading them to YouTube.
+Self-hosted Go web application for browsing Svila.ai recordings, remuxing HLS streams into MP4s with `ffmpeg`, and uploading them to YouTube.
 
 ## Requirements
 
