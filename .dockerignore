@@ -1,0 +1,6 @@
+.git
+bin
+data
+.env
+*.db*
+coverage.out

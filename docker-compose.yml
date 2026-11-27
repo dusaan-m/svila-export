@@ -1,0 +1,30 @@
+services:
+  svila-export:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: svila-export
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=8080
+      - DATA_DIR=/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: svila-cloudflared
+    restart: unless-stopped
+    profiles:
+      - tunnel
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      svila-export:
+        condition: service_healthy
