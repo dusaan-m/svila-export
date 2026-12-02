@@ -59,13 +59,31 @@ type LoginData struct {
 }
 
 type DashboardData struct {
-	Meta          PageMeta
-	InitialURL    string
-	Settings      db.UserSettings
-	Playlists     []PlaylistOption
-	PlaylistError string
-	ActiveJobs    []JobViewModel
-	HistoryJobs   []JobViewModel
+	Meta            PageMeta
+	InitialURL      string
+	SvilaConfigured bool
+	Settings        db.UserSettings
+	Playlists       []PlaylistOption
+	PlaylistError   string
+	ActiveJobs      []JobViewModel
+	HistoryJobs     []JobViewModel
+}
+
+type RecommendationItemViewModel struct {
+	Item              svila.LibraryItem
+	DisplayTitle      string
+	SummaryLine       string
+	RelativeTime      string
+	ThumbnailURL      string
+	IsActiveRecording bool
+	StatusLabel       string
+	StatusClass       string
+	StatusPulse       bool
+}
+
+type RecommendationsData struct {
+	Items                []RecommendationItemViewModel
+	DefaultUploadEnabled bool
 }
 
 type LibraryItemViewModel struct {
@@ -73,7 +91,7 @@ type LibraryItemViewModel struct {
 	DisplayTitle  string
 	SummaryLine   string
 	ThumbnailURL  string
-	StatusKind    string // "in_queue" | "on_youtube" | "downloaded" | "cold_archive" | "unavailable" | "new"
+	StatusKind    string // "waiting_svila" | "in_queue" | "on_youtube" | "downloaded" | "cold_archive" | "unavailable" | "new"
 	BadgeLabel    string
 	BadgeClass    string
 	BadgePulse    bool
@@ -81,6 +99,7 @@ type LibraryItemViewModel struct {
 	ExistingJobID string
 	YouTubeURL    string
 	CanQueue      bool
+	CanWait       bool
 	ColdArchived  bool
 }
 
@@ -248,6 +267,8 @@ func FindPlaylistTitle(options []PlaylistOption, playlistID string) string {
 
 func badgeForJob(j db.Job, isDownloadOnly bool) (string, string, bool) {
 	switch j.Status {
+	case db.JobStatusWaitingSvila:
+		return "Waiting for Svila", "chip-amber", true
 	case db.JobStatusQueued:
 		if j.QueuePosition != nil && *j.QueuePosition > 0 {
 			return fmt.Sprintf("Queued #%d", *j.QueuePosition), "chip-neutral", false
@@ -315,6 +336,13 @@ func timelineForJob(j db.Job, isDownloadOnly, hasMissing bool) []TimelineStep {
 		} else if j.SegmentsState == db.ArtifactStateAvailable {
 			s[0].State = "done"
 		}
+	}
+	if j.Status == db.JobStatusWaitingSvila {
+		waitStep := TimelineStep{Label: "Svila", State: "active"}
+		if isDownloadOnly {
+			return append([]TimelineStep{waitStep}, s[:2]...)
+		}
+		return append([]TimelineStep{waitStep}, s...)
 	}
 	if isDownloadOnly {
 		return s[:2]

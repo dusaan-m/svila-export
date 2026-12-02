@@ -33,6 +33,7 @@ type CreateJobParams struct {
 	PrivacyStatus    string
 	TargetPlaylistID string
 	UploadEnabled    bool
+	WaitForSvila     bool
 	Message          string
 }
 
@@ -51,10 +52,11 @@ type RequeueJobOptions struct {
 }
 
 type RecoveryResult struct {
-	RequeuedCount     int
-	ReadyCount        int
-	FailedCount       int
-	ResumeYouTubeJobs []Job
+	RequeuedCount          int
+	ReadyCount             int
+	FailedCount            int
+	ResumeYouTubeJobs      []Job
+	ResumeWaitingSvilaJobs []Job
 }
 
 const jobSelectCols = `
@@ -323,9 +325,17 @@ func (s *Store) CreateJobChecked(ctx context.Context, params CreateJobParams, fo
 			return err
 		}
 
-		pos, err := nextQueuePositionTx(ctx, tx)
-		if err != nil {
-			return err
+		initialStatus := JobStatusQueued
+		var posArg any
+		if params.WaitForSvila {
+			initialStatus = JobStatusWaitingSvila
+			posArg = nil
+		} else {
+			pos, err := nextQueuePositionTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			posArg = pos
 		}
 
 		nowStr := FormatTime(time.Now().UTC())
@@ -335,7 +345,11 @@ func (s *Store) CreateJobChecked(ctx context.Context, params CreateJobParams, fo
 		}
 		message := params.Message
 		if message == "" {
-			message = "Waiting in transfer queue…"
+			if params.WaitForSvila {
+				message = "Waiting for Svila to finish processing…"
+			} else {
+				message = "Waiting in transfer queue…"
+			}
 		}
 
 		_, err = tx.ExecContext(ctx, `
@@ -348,15 +362,17 @@ func (s *Store) CreateJobChecked(ctx context.Context, params CreateJobParams, fo
 		`,
 			jobID, params.UserID, params.SourceURL, params.SvilaVideoID,
 			params.Title, params.Description, privacy, params.TargetPlaylistID, boolToInt(params.UploadEnabled),
-			JobStatusQueued, pos, message,
+			initialStatus, posArg, message,
 			ArtifactStatePending, ArtifactStatePending, nowStr, nowStr,
 		)
 		if err != nil {
 			return fmt.Errorf("insert job: %w", err)
 		}
 
-		if err := reindexQueueTx(ctx, tx); err != nil {
-			return err
+		if initialStatus == JobStatusQueued {
+			if err := reindexQueueTx(ctx, tx); err != nil {
+				return err
+			}
 		}
 
 		created, err = getJobExec(ctx, tx, jobID)
@@ -570,11 +586,11 @@ func (s *Store) UpdateJobMetadata(ctx context.Context, userID, id, title, descri
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET title = ?, description = ?, privacy_status = ?, target_playlist_id = ?, updated_at = ?
-			WHERE id = ? AND user_id = ? AND status IN (?, ?, ?, ?, ?)
+			WHERE id = ? AND user_id = ? AND status IN (?, ?, ?, ?, ?, ?)
 		`,
 			title, description, privacy, targetPlaylistID, nowStr,
 			id, userID,
-			JobStatusQueued, JobStatusResolving, JobStatusDownloading, JobStatusAssembling, JobStatusReady,
+			JobStatusWaitingSvila, JobStatusQueued, JobStatusResolving, JobStatusDownloading, JobStatusAssembling, JobStatusReady,
 		)
 		if err != nil {
 			return fmt.Errorf("update job metadata %q: %w", id, err)
@@ -763,6 +779,114 @@ func (s *Store) CancelQueuedJob(ctx context.Context, userID, id, message string)
 	return updated, nil
 }
 
+func (s *Store) CancelWaitingSvilaJob(ctx context.Context, userID, id, message string) (*Job, error) {
+	if message == "" {
+		message = "Cancelled by user."
+	}
+	nowStr := FormatTime(time.Now().UTC())
+	return s.execGuardedJob(ctx, id, fmt.Sprintf("cancel waiting_svila job %q", id), `
+		UPDATE jobs
+		SET status = ?, queue_position = NULL, message = ?, updated_at = ?
+		WHERE id = ? AND user_id = ? AND status = ?
+	`, JobStatusCancelled, message, nowStr, id, userID, JobStatusWaitingSvila)
+}
+
+func (s *Store) UpdateWaitingSvilaMessage(ctx context.Context, id, message string) (*Job, error) {
+	nowStr := FormatTime(time.Now().UTC())
+	return s.execGuardedJob(ctx, id, fmt.Sprintf("update waiting_svila message %q", id), `
+		UPDATE jobs
+		SET message = ?, updated_at = ?
+		WHERE id = ? AND status = ?
+	`, message, nowStr, id, JobStatusWaitingSvila)
+}
+
+func (s *Store) FailWaitingSvilaJob(ctx context.Context, id, message string) (*Job, error) {
+	nowStr := FormatTime(time.Now().UTC())
+	return s.execGuardedJob(ctx, id, fmt.Sprintf("fail waiting_svila job %q", id), `
+		UPDATE jobs
+		SET status = ?, queue_position = NULL, message = ?, updated_at = ?
+		WHERE id = ? AND status = ?
+	`, JobStatusFailed, message, nowStr, id, JobStatusWaitingSvila)
+}
+
+func (s *Store) TransitionWaitingSvilaToQueued(
+	ctx context.Context,
+	id string,
+	playlistURL string,
+	matchDate string,
+	metaJSON string,
+	durationSec *float64,
+	renderTitle func(currentTitle string) string,
+	message string,
+) (*Job, error) {
+	var updated *Job
+	err := s.withTx(ctx, "transition waiting_svila to queued", func(tx *sql.Tx) error {
+		current, err := getJobExec(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if current.Status != JobStatusWaitingSvila {
+			return ErrInvalidJobState
+		}
+
+		title := current.Title
+		if renderTitle != nil {
+			title = renderTitle(current.Title)
+		}
+
+		dur := current.DurationSeconds
+		if dur == nil && durationSec != nil && *durationSec > 0 {
+			v := *durationSec
+			dur = &v
+		}
+
+		pos, err := nextQueuePositionTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if message == "" {
+			message = "Svila recording ready — queued for download…"
+		}
+
+		nowStr := FormatTime(time.Now().UTC())
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET playlist_url = ?,
+				match_date = ?,
+				svila_meta_json = ?,
+				title = ?,
+				duration_seconds = ?,
+				status = ?,
+				queue_position = ?,
+				message = ?,
+				updated_at = ?
+			WHERE id = ? AND status = ?
+		`, playlistURL, matchDate, metaJSON, title, dur, JobStatusQueued, pos, message, nowStr, id, JobStatusWaitingSvila)
+		if err != nil {
+			return fmt.Errorf("transition waiting_svila job %q: %w", id, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("transition waiting_svila rows affected: %w", err)
+		}
+		if n == 0 {
+			return ErrInvalidJobState
+		}
+
+		if err := reindexQueueTx(ctx, tx); err != nil {
+			return err
+		}
+
+		updated, err = getJobExec(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 func (s *Store) MarkJobCancelled(ctx context.Context, id, message string) (*Job, error) {
 	if message == "" {
 		message = "Cancelled by user."
@@ -942,6 +1066,17 @@ func (s *Store) RecoverInProgressJobs(
 		}
 		result.ResumeYouTubeJobs = ytJobs
 
+		waitingSvilaJobs, err := queryJobsList(ctx, tx, `
+			SELECT `+jobSelectCols+`
+			FROM jobs
+			WHERE status = ?
+			ORDER BY created_at ASC, id ASC
+		`, JobStatusWaitingSvila)
+		if err != nil {
+			return fmt.Errorf("query waiting_svila jobs: %w", err)
+		}
+		result.ResumeWaitingSvilaJobs = waitingSvilaJobs
+
 		return reindexQueueTx(ctx, tx)
 	})
 	if err != nil {
@@ -1050,13 +1185,14 @@ func (s *Store) MarkJobMP4Swept(ctx context.Context, id string, now time.Time) (
 			updated_at = ?
 		WHERE id = ?
 			AND mp4_state = ?
-			AND status NOT IN (?, ?, ?, ?, ?)
+			AND status NOT IN (?, ?, ?, ?, ?, ?)
 	`,
 		ArtifactStateDeleted,
 		nowStr,
 		nowStr,
 		id,
 		ArtifactStateAvailable,
+		JobStatusWaitingSvila,
 		JobStatusQueued,
 		JobStatusResolving,
 		JobStatusDownloading,

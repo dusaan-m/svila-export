@@ -195,12 +195,13 @@ func runServe(args []string, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("startup crash recovery: %w", err)
 	}
-	if recovery.RequeuedCount > 0 || recovery.ReadyCount > 0 || recovery.FailedCount > 0 || recovery.ResumedYouTubeCount > 0 {
+	if recovery.RequeuedCount > 0 || recovery.ReadyCount > 0 || recovery.FailedCount > 0 || recovery.ResumedYouTubeCount > 0 || recovery.ResumedWaitingSvilaCount > 0 {
 		logger.Info("recovered interrupted jobs on startup",
 			"requeued", recovery.RequeuedCount,
 			"ready", recovery.ReadyCount,
 			"failed", recovery.FailedCount,
 			"resumed_youtube", recovery.ResumedYouTubeCount,
+			"resumed_waiting_svila", recovery.ResumedWaitingSvilaCount,
 		)
 	}
 

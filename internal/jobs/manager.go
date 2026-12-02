@@ -49,8 +49,11 @@ type ManagerConfig struct {
 	Notifier              JobNotifier
 	YouTubePollInterval   time.Duration
 	YouTubeMonitorTimeout time.Duration
+	SvilaPollInterval     time.Duration
+	SvilaWaitTimeout      time.Duration
 	SweepInterval         time.Duration
 	OnResumeYouTubeWatch  func(job db.Job)
+	OnResumeSvilaWait     func(job db.Job)
 	OnYouTubeProgress     func(job db.Job, prev *YouTubeProcessing, cur YouTubeProcessing)
 	FreeSpace             func(path string) (uint64, error)
 	Logger                *slog.Logger
@@ -72,8 +75,11 @@ type Manager struct {
 	notifier              JobNotifier
 	youtubePollInterval   time.Duration
 	youtubeMonitorTimeout time.Duration
+	svilaPollInterval     time.Duration
+	svilaWaitTimeout      time.Duration
 	sweepInterval         time.Duration
 	onResumeYouTubeWatch  func(job db.Job)
+	onResumeSvilaWait     func(job db.Job)
 	onYouTubeProgress     func(job db.Job, prev *YouTubeProcessing, cur YouTubeProcessing)
 	freeSpace             func(path string) (uint64, error)
 	logger                *slog.Logger
@@ -91,16 +97,22 @@ type Manager struct {
 	runCancel       context.CancelFunc
 	workerDone      chan struct{}
 	sweeperDone     chan struct{}
-	pendingMonitors []db.Job
-	activeJobID     string
-	activeCancel    context.CancelFunc
-	activeCancelled bool
-	activeDone      chan struct{}
+	pendingMonitors   []db.Job
+	pendingSvilaWaits []db.Job
+	activeJobID       string
+	activeCancel      context.CancelFunc
+	activeCancelled   bool
+	activeDone        chan struct{}
 
 	monitorMu sync.Mutex
 	monitors  map[string]context.CancelFunc
 	monitorWG sync.WaitGroup
-	notifyWG  sync.WaitGroup
+
+	svilaMonitorMu sync.Mutex
+	svilaMonitors  map[string]context.CancelFunc
+	svilaMonitorWG sync.WaitGroup
+
+	notifyWG sync.WaitGroup
 }
 
 func NewManager(cfg ManagerConfig) *Manager {
@@ -144,6 +156,14 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if monitorTimeout <= 0 {
 		monitorTimeout = defaultYouTubeMonitorTimeout
 	}
+	svilaPollInterval := cfg.SvilaPollInterval
+	if svilaPollInterval <= 0 {
+		svilaPollInterval = defaultSvilaPollInterval
+	}
+	svilaWaitTimeout := cfg.SvilaWaitTimeout
+	if svilaWaitTimeout <= 0 {
+		svilaWaitTimeout = defaultSvilaWaitTimeout
+	}
 	sweepInterval := cfg.SweepInterval
 	if sweepInterval <= 0 {
 		sweepInterval = defaultSweepInterval
@@ -163,8 +183,11 @@ func NewManager(cfg ManagerConfig) *Manager {
 		notifier:              cfg.Notifier,
 		youtubePollInterval:   pollInterval,
 		youtubeMonitorTimeout: monitorTimeout,
+		svilaPollInterval:     svilaPollInterval,
+		svilaWaitTimeout:      svilaWaitTimeout,
 		sweepInterval:         sweepInterval,
 		onResumeYouTubeWatch:  cfg.OnResumeYouTubeWatch,
+		onResumeSvilaWait:     cfg.OnResumeSvilaWait,
 		onYouTubeProgress:     cfg.OnYouTubeProgress,
 		freeSpace:             freeSpace,
 		logger:                logger,
@@ -172,6 +195,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		location:              loc,
 		queueSignal:           make(chan struct{}, 1),
 		monitors:              make(map[string]context.CancelFunc),
+		svilaMonitors:         make(map[string]context.CancelFunc),
 	}
 }
 
@@ -271,17 +295,26 @@ func (m *Manager) RecoverOnStartup(ctx context.Context) (RecoverySummary, error)
 			m.onResumeYouTubeWatch(j)
 		}
 	}
+	if m.onResumeSvilaWait != nil {
+		for _, j := range res.ResumeWaitingSvilaJobs {
+			m.onResumeSvilaWait(j)
+		}
+	}
 
-	if len(res.ResumeYouTubeJobs) > 0 {
+	if len(res.ResumeYouTubeJobs) > 0 || len(res.ResumeWaitingSvilaJobs) > 0 {
 		m.mu.Lock()
 		alreadyStarted := m.started
 		if !alreadyStarted {
 			m.pendingMonitors = append(m.pendingMonitors, res.ResumeYouTubeJobs...)
+			m.pendingSvilaWaits = append(m.pendingSvilaWaits, res.ResumeWaitingSvilaJobs...)
 		}
 		m.mu.Unlock()
 		if alreadyStarted {
 			for _, j := range res.ResumeYouTubeJobs {
 				m.launchYouTubeMonitor(j)
+			}
+			for _, j := range res.ResumeWaitingSvilaJobs {
+				m.launchSvilaMonitor(j)
 			}
 		}
 	}
@@ -291,10 +324,11 @@ func (m *Manager) RecoverOnStartup(ctx context.Context) (RecoverySummary, error)
 	}
 
 	return RecoverySummary{
-		RequeuedCount:       res.RequeuedCount,
-		ReadyCount:          res.ReadyCount,
-		FailedCount:         res.FailedCount,
-		ResumedYouTubeCount: len(res.ResumeYouTubeJobs),
+		RequeuedCount:            res.RequeuedCount,
+		ReadyCount:               res.ReadyCount,
+		FailedCount:              res.FailedCount,
+		ResumedYouTubeCount:      len(res.ResumeYouTubeJobs),
+		ResumedWaitingSvilaCount: len(res.ResumeWaitingSvilaJobs),
 	}, nil
 }
 
@@ -314,6 +348,8 @@ func (m *Manager) Start(ctx context.Context) {
 	m.sweeperDone = sweeperDone
 	pending := m.pendingMonitors
 	m.pendingMonitors = nil
+	pendingSvila := m.pendingSvilaWaits
+	m.pendingSvilaWaits = nil
 	m.mu.Unlock()
 
 	go func() {
@@ -328,6 +364,9 @@ func (m *Manager) Start(ctx context.Context) {
 
 	for _, j := range pending {
 		m.launchYouTubeMonitor(j)
+	}
+	for _, j := range pendingSvila {
+		m.launchSvilaMonitor(j)
 	}
 
 	// Trigger an immediate queue pass in case queued rows already exist at startup.
@@ -362,6 +401,9 @@ func (m *Manager) Stop(ctx context.Context) error {
 		}
 	}
 	if err := waitGroup(ctx, &m.monitorWG); err != nil {
+		return err
+	}
+	if err := waitGroup(ctx, &m.svilaMonitorWG); err != nil {
 		return err
 	}
 
@@ -420,6 +462,11 @@ func (m *Manager) Submit(ctx context.Context, userID string, input CreateJobInpu
 		uploadEnabled = input.UploadEnabled
 	}
 
+	initialMessage := "Waiting in transfer queue…"
+	if input.WaitForSvila {
+		initialMessage = "Waiting for Svila to finish processing…"
+	}
+
 	created, err := m.store.CreateJobChecked(ctx, db.CreateJobParams{
 		UserID:           userID,
 		SourceURL:        parsedURL.CanonicalURL,
@@ -429,7 +476,8 @@ func (m *Manager) Submit(ctx context.Context, userID string, input CreateJobInpu
 		PrivacyStatus:    privacy,
 		TargetPlaylistID: playlistID,
 		UploadEnabled:    uploadEnabled,
-		Message:          "Waiting in transfer queue…",
+		WaitForSvila:     input.WaitForSvila,
+		Message:          initialMessage,
 	}, input.Force)
 	if err != nil {
 		var dup *db.DuplicateJobError
@@ -440,7 +488,11 @@ func (m *Manager) Submit(ctx context.Context, userID string, input CreateJobInpu
 	}
 
 	m.emitTransition(created, true, false)
-	m.notifyQueue()
+	if created.Status == db.JobStatusWaitingSvila {
+		m.launchSvilaMonitor(*created)
+	} else {
+		m.notifyQueue()
+	}
 	return created, nil
 }
 
@@ -490,6 +542,19 @@ func (m *Manager) Cancel(ctx context.Context, userID, jobID string) (*db.Job, er
 	}
 	if !job.IsCancellable() {
 		return nil, ErrInvalidTransition
+	}
+
+	if job.Status == db.JobStatusWaitingSvila {
+		m.cancelSvilaMonitor(jobID)
+		cancelled, cancelErr := m.store.CancelWaitingSvilaJob(ctx, userID, jobID, "Cancelled by user.")
+		if cancelErr == nil {
+			m.emitTransition(cancelled, true, true)
+			return cancelled, nil
+		}
+		if !errors.Is(cancelErr, db.ErrInvalidJobState) {
+			return nil, cancelErr
+		}
+		// Monitor may have just transitioned it to queued/running; fall through.
 	}
 
 	if cancelled, handled, cancelErr := m.tryCancelActive(ctx, userID, jobID); handled {
@@ -751,6 +816,7 @@ func (m *Manager) DeleteJob(ctx context.Context, userID, jobID string) (*db.Job,
 	}
 
 	m.cancelYouTubeMonitor(jobID)
+	m.cancelSvilaMonitor(jobID)
 
 	if jobDir, dirErr := SafeJobDir(m.jobsDir, jobID); dirErr == nil {
 		if rmErr := os.RemoveAll(jobDir); rmErr != nil {

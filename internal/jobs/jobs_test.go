@@ -1325,3 +1325,141 @@ func TestManagerJobNotifierHooks(t *testing.T) {
 		t.Fatalf("expected 1 NotifyYouTubeProgress call for %s only, got %+v", jYT.ID, notifier.ytProgress)
 	}
 }
+
+func TestWaitingSvilaMonitorAutoStartsCancelAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	h := newJobsHarness(t)
+
+	var resolveAttempts atomic.Int32
+	var curNowMu sync.Mutex
+	curNow := time.Now().UTC()
+	nowFn := func() time.Time {
+		curNowMu.Lock()
+		defer curNowMu.Unlock()
+		return curNow
+	}
+
+	notifier := &fakeJobNotifier{}
+	var resumedIDs []string
+
+	mgr := NewManager(ManagerConfig{
+		Store:             h.store,
+		Sealer:            h.sealer,
+		DataDir:           h.dataDir,
+		JobsDir:           h.jobsDir,
+		SvilaPollInterval: 15 * time.Millisecond,
+		SvilaWaitTimeout:  5 * time.Minute,
+		Now:               nowFn,
+		Notifier:          notifier,
+		OnResumeSvilaWait: func(job db.Job) {
+			resumedIDs = append(resumedIDs, job.ID)
+		},
+		Resolver: &fakeResolver{fn: func(ctx context.Context, creds svila.Credentials, inputURL string, opts svila.ResolveOptions) (*svila.ResolvedVideo, error) {
+			if strings.Contains(inputURL, "vid_wait_ok") {
+				n := resolveAttempts.Add(1)
+				if n == 1 {
+					return nil, svila.ErrRecordingActive
+				}
+				if n == 2 {
+					return nil, svila.ErrPlaylistNotReady
+				}
+				return &svila.ResolvedVideo{
+					VideoID:      "vid_wait_ok",
+					CanonicalURL: "https://app.svila.ai/videos/vid_wait_ok",
+					PlaylistURL:  "https://cdn2.smartcourt.ai/club/2026-12-02/vid_wait_ok/modified_playlist.m3u8",
+					MatchDate:    "2026-12-02",
+					Metadata:     svila.MatchMetadata{VideoID: "vid_wait_ok", ClubName: "Padel Club", CourtName: "Court 1"},
+				}, nil
+			}
+			return nil, svila.ErrPlaylistNotReady
+		}},
+		Downloader: &fakeDownloader{fn: func(ctx context.Context, opts hls.DownloadOptions) (*hls.DownloadResult, error) {
+			return &hls.DownloadResult{SegmentCount: 1, DurationSeconds: 60}, nil
+		}},
+		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			if err := os.WriteFile(opts.OutputPath, []byte("fake-mp4-data"), 0o640); err != nil {
+				return nil, err
+			}
+			return &ffmpeg.RemuxResult{OutputBytes: 13}, nil
+		}},
+	})
+
+	// Seed a waiting_svila job before startup to verify RecoverOnStartup resumes watching it.
+	preWait, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        h.user.ID,
+		SourceURL:     "https://app.svila.ai/videos/vid_wait_ok",
+		SvilaVideoID:  "vid_wait_ok",
+		UploadEnabled: false,
+		WaitForSvila:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("seed waiting job: %v", err)
+	}
+
+	recov, err := mgr.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	if recov.ResumedWaitingSvilaCount != 1 || len(resumedIDs) != 1 || resumedIDs[0] != preWait.ID {
+		t.Fatalf("expected 1 resumed waiting_svila job, got %+v / %v", recov, resumedIDs)
+	}
+
+	mgr.Start(ctx)
+	defer func() { _ = mgr.Stop(context.Background()) }()
+
+	// Wait for the resumed job to poll (ACTIVE -> PlaylistNotReady -> Ready), transition to queued, download, and complete.
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, err := h.store.GetJob(ctx, preWait.ID)
+		return err == nil && g.Status == db.JobStatusCompleted
+	}, "waiting_svila auto-transfer completes")
+
+	if resolveAttempts.Load() < 3 {
+		t.Fatalf("expected at least 3 Svila polls before readiness, got %d", resolveAttempts.Load())
+	}
+
+	// Cancel a waiting_svila job while polling.
+	cancelJob, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL:              "https://app.svila.ai/videos/vid_wait_cancel",
+		HasUploadEnabled: true,
+		UploadEnabled:    false,
+		WaitForSvila:     true,
+	})
+	if err != nil {
+		t.Fatalf("Submit cancelJob: %v", err)
+	}
+	if cancelJob.Status != db.JobStatusWaitingSvila {
+		t.Fatalf("expected waiting_svila, got %s", cancelJob.Status)
+	}
+	cancelled, err := mgr.Cancel(ctx, h.user.ID, cancelJob.ID)
+	if err != nil || cancelled.Status != db.JobStatusCancelled {
+		t.Fatalf("Cancel waiting_svila failed: job=%+v err=%v", cancelled, err)
+	}
+
+	// Timeout a waiting_svila job by advancing clock past SvilaWaitTimeout.
+	timeoutJob, err := mgr.Submit(ctx, h.user.ID, CreateJobInput{
+		URL:              "https://app.svila.ai/videos/vid_wait_timeout",
+		HasUploadEnabled: true,
+		UploadEnabled:    false,
+		WaitForSvila:     true,
+	})
+	if err != nil {
+		t.Fatalf("Submit timeoutJob: %v", err)
+	}
+	curNowMu.Lock()
+	curNow = timeoutJob.CreatedAt.Add(10 * time.Minute)
+	curNowMu.Unlock()
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		g, err := h.store.GetJob(ctx, timeoutJob.ID)
+		return err == nil && g.Status == db.JobStatusFailed
+	}, "waiting_svila timeout fails")
+
+	if err := mgr.Stop(ctx); err != nil {
+		t.Fatalf("mgr.Stop: %v", err)
+	}
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if len(notifier.jobFailed) != 1 || notifier.jobFailed[0].ID != timeoutJob.ID {
+		t.Fatalf("expected NotifyJobFailed for timed-out waiting job, got %+v", notifier.jobFailed)
+	}
+}

@@ -59,6 +59,13 @@
     if (titleInput) titleInput.value = "";
     const feedback = document.getElementById("transfer-feedback");
     if (feedback) feedback.innerHTML = "";
+    const recsSlot = document.getElementById("recommendations-slot");
+    if (recsSlot && recsSlot.firstElementChild && typeof window.htmx !== "undefined") {
+      window.htmx.ajax("GET", "/partials/recommendations", {
+        target: "#recommendations-slot",
+        swap: "innerHTML",
+      });
+    }
   });
 
   document.addEventListener("click", async (event) => {
@@ -271,10 +278,31 @@
   if (!liveRoot) return;
 
   let lastSSEActivity = Date.now();
+  let lastRecsCheck = Date.now();
   let activeSource = null;
   let pendingSync = false;
   let syncInFlight = false;
+  let recsInFlight = false;
   const boundSources = new WeakSet();
+
+  const syncRecommendations = (force) => {
+    if (typeof window.htmx === "undefined") return;
+    const slot = document.getElementById("recommendations-slot");
+    if (!slot || slot.dataset.recommendationsEnabled !== "1") return;
+    if (recsInFlight) return;
+    const now = Date.now();
+    if (!force && now - lastRecsCheck < 20000) return;
+    lastRecsCheck = now;
+    recsInFlight = true;
+    Promise.resolve(
+      window.htmx.ajax("GET", "/partials/recommendations", {
+        target: "#recommendations-slot",
+        swap: "innerHTML",
+      })
+    ).finally(() => {
+      recsInFlight = false;
+    });
+  };
 
   const markActivity = () => {
     lastSSEActivity = Date.now();
@@ -387,6 +415,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       syncJobs();
+      syncRecommendations(false);
       if (isSSEStale(25000)) {
         reconnectSSE();
       }
@@ -395,12 +424,14 @@
 
   window.addEventListener("online", () => {
     syncJobs();
+    syncRecommendations(false);
     reconnectSSE();
   });
 
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) {
       syncJobs();
+      syncRecommendations(false);
       reconnectSSE();
     }
   });

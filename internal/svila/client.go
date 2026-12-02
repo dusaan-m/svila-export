@@ -78,9 +78,18 @@ func (i LibraryItem) IsColdArchived() bool {
 	return isColdStorageStatus(i.MediaStorageStatus) || i.Metadata.IsColdArchived()
 }
 
+func (i LibraryItem) IsActiveRecording() bool {
+	return strings.EqualFold(strings.TrimSpace(i.Status), "ACTIVE")
+}
+
+func (i LibraryItem) EffectiveTime() *time.Time {
+	return effectiveItemTime(i)
+}
+
 type LibraryListOptions struct {
 	Limit         int
 	ExcludeShared bool
+	IncludeActive bool
 }
 
 type LibraryResult struct {
@@ -298,6 +307,9 @@ func (c *Client) ResolveVideo(ctx context.Context, creds Credentials, inputURL s
 	if meta.IsColdArchived() {
 		return nil, ErrColdArchived
 	}
+	if strings.EqualFold(strings.TrimSpace(meta.Status), "ACTIVE") {
+		return nil, ErrRecordingActive
+	}
 	playlistURL, err := FindPlaylistURL(record)
 	if err != nil {
 		return nil, err
@@ -334,7 +346,7 @@ func (c *Client) ListRecordings(ctx context.Context, creds Credentials, opts Lib
 		return nil, fmt.Errorf("%w: missing localId in Firebase auth response", ErrAuthFailed)
 	}
 
-	ownedDocs, err := c.queryOwnedRecordings(ctx, session.IDToken, session.UID, limit)
+	ownedDocs, err := c.queryOwnedRecordings(ctx, session.IDToken, session.UID, limit, opts.IncludeActive)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +355,7 @@ func (c *Client) ListRecordings(ctx context.Context, creds Credentials, opts Lib
 	itemsByID := make(map[string]LibraryItem, len(ownedDocs))
 	for _, doc := range ownedDocs {
 		item, ok := c.buildLibraryItem(doc, false)
-		if !ok || isExcludedOwnedStatus(item.Status) {
+		if !ok || isExcludedOwnedStatus(item.Status, opts.IncludeActive) {
 			continue
 		}
 		itemsByID[item.VideoID] = item
@@ -359,7 +371,7 @@ func (c *Client) ListRecordings(ctx context.Context, creds Credentials, opts Lib
 		} else {
 			for _, doc := range sharedDocs {
 				item, ok := c.buildLibraryItem(doc, true)
-				if !ok || strings.EqualFold(item.Status, "DELETED") {
+				if !ok || isExcludedSharedStatus(item.Status, opts.IncludeActive) {
 					continue
 				}
 				if _, exists := itemsByID[item.VideoID]; !exists {
@@ -398,8 +410,19 @@ func (e *firestoreRunQueryError) isPreconditionFailure() bool {
 	return e.StatusCode == http.StatusBadRequest || strings.EqualFold(e.Status, "FAILED_PRECONDITION")
 }
 
-func (c *Client) queryOwnedRecordings(ctx context.Context, idToken, uid string, limit int) ([]firestoreDocument, error) {
+func (c *Client) queryOwnedRecordings(ctx context.Context, idToken, uid string, limit int, includeActive bool) ([]firestoreDocument, error) {
 	historyThroughMs := c.now().Add(24 * time.Hour).UnixMilli()
+	excludedValues := []map[string]any{
+		{"stringValue": "DELETED"},
+		{"stringValue": "UPCOMING"},
+	}
+	if !includeActive {
+		excludedValues = []map[string]any{
+			{"stringValue": "DELETED"},
+			{"stringValue": "ACTIVE"},
+			{"stringValue": "UPCOMING"},
+		}
+	}
 	primaryQuery := map[string]any{
 		"structuredQuery": map[string]any{
 			"from": []map[string]any{{"collectionId": "recordingSessions"}},
@@ -410,11 +433,7 @@ func (c *Client) queryOwnedRecordings(ctx context.Context, idToken, uid string, 
 						fieldFilter("userId", "EQUAL", map[string]any{"stringValue": uid}),
 						fieldFilter("status", "NOT_IN", map[string]any{
 							"arrayValue": map[string]any{
-								"values": []map[string]any{
-									{"stringValue": "DELETED"},
-									{"stringValue": "ACTIVE"},
-									{"stringValue": "UPCOMING"},
-								},
+								"values": excludedValues,
 							},
 						}),
 						fieldFilter("createdAt", "LESS_THAN_OR_EQUAL", map[string]any{
@@ -563,7 +582,7 @@ func (c *Client) buildLibraryItem(doc firestoreDocument, shared bool) (LibraryIt
 	record := DecodeFirestoreFields(doc.Fields)
 	meta := ExtractMetadata(videoID, record)
 	playlistURL, err := FindPlaylistURL(record)
-	playable := err == nil && !meta.IsColdArchived()
+	playable := err == nil && !meta.IsColdArchived() && !strings.EqualFold(strings.TrimSpace(meta.Status), "ACTIVE")
 	if !playable {
 		playlistURL = ""
 	}
@@ -598,10 +617,23 @@ func (c *Client) buildLibraryItem(doc firestoreDocument, shared bool) (LibraryIt
 	}, true
 }
 
-func isExcludedOwnedStatus(status string) bool {
+func isExcludedOwnedStatus(status string, includeActive bool) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "DELETED", "ACTIVE", "UPCOMING":
+	case "DELETED", "UPCOMING":
 		return true
+	case "ACTIVE":
+		return !includeActive
+	default:
+		return false
+	}
+}
+
+func isExcludedSharedStatus(status string, includeActive bool) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "DELETED", "UPCOMING":
+		return true
+	case "ACTIVE":
+		return !includeActive
 	default:
 		return false
 	}

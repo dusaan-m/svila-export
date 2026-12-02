@@ -44,6 +44,7 @@ type UserSettings struct {
 
 // Job status constants matching the SQLite jobs state machine.
 const (
+	JobStatusWaitingSvila      = "waiting_svila"
 	JobStatusQueued            = "queued"
 	JobStatusResolving         = "resolving"
 	JobStatusDownloading       = "downloading"
@@ -100,7 +101,7 @@ type Job struct {
 
 func (j Job) IsActive() bool {
 	switch j.Status {
-	case JobStatusQueued, JobStatusResolving, JobStatusDownloading,
+	case JobStatusWaitingSvila, JobStatusQueued, JobStatusResolving, JobStatusDownloading,
 		JobStatusAssembling, JobStatusUploading, JobStatusYouTubeProcessing:
 		return true
 	default:
@@ -118,7 +119,7 @@ func (j Job) IsRunningTransfer() bool {
 }
 
 func (j Job) IsInFlightTransfer() bool {
-	return j.Status == JobStatusQueued || j.IsRunningTransfer()
+	return j.Status == JobStatusWaitingSvila || j.Status == JobStatusQueued || j.IsRunningTransfer()
 }
 
 func (j Job) IsSoftDuplicateStatus() bool {
@@ -132,7 +133,7 @@ func (j Job) IsSoftDuplicateStatus() bool {
 
 func (j Job) IsEditable() bool {
 	switch j.Status {
-	case JobStatusQueued, JobStatusResolving, JobStatusDownloading, JobStatusAssembling, JobStatusReady:
+	case JobStatusWaitingSvila, JobStatusQueued, JobStatusResolving, JobStatusDownloading, JobStatusAssembling, JobStatusReady:
 		return true
 	default:
 		return false

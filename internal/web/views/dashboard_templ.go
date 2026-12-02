@@ -38,33 +38,43 @@ func DashboardPage(data DashboardData) templ.Component {
 				}()
 			}
 			ctx = templ.InitializeContext(ctx)
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 1, "<div id=\"transfers-live\" class=\"stack\" hx-ext=\"sse\" sse-connect=\"/api/events\"><section class=\"card\" aria-labelledby=\"new-transfer-heading\"><div class=\"card-header\"><div><h1 id=\"new-transfer-heading\" class=\"card-title\">New Transfer</h1><p class=\"card-subtitle\">Paste or share a Svila match link to export.</p></div></div><form class=\"stack\" method=\"post\" action=\"/api/jobs\" hx-post=\"/api/jobs\" hx-target=\"#transfer-feedback\" hx-swap=\"innerHTML\" data-transfer-form><input type=\"hidden\" name=\"options_present\" value=\"1\"><div class=\"field\"><label for=\"svila-url\">Svila match URL</label><div class=\"input-action-row\"><input id=\"svila-url\" name=\"url\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" placeholder=\"https://app.svila.ai/videos/...\" value=\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 1, "<div id=\"transfers-live\" class=\"stack\" hx-ext=\"sse\" sse-connect=\"/api/events\">")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			if data.SvilaConfigured {
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, "<div id=\"recommendations-slot\" data-recommendations-enabled=\"1\" hx-get=\"/partials/recommendations\" hx-trigger=\"load\" hx-swap=\"innerHTML\"></div>")
+				if templ_7745c5c3_Err != nil {
+					return templ_7745c5c3_Err
+				}
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "<section class=\"card\" aria-labelledby=\"new-transfer-heading\"><div class=\"card-header\"><div><h1 id=\"new-transfer-heading\" class=\"card-title\">New Transfer</h1><p class=\"card-subtitle\">Paste or share a Svila match link to export.</p></div></div><form class=\"stack\" method=\"post\" action=\"/api/jobs\" hx-post=\"/api/jobs\" hx-target=\"#transfer-feedback\" hx-swap=\"innerHTML\" data-transfer-form><input type=\"hidden\" name=\"options_present\" value=\"1\"><div class=\"field\"><label for=\"svila-url\">Svila match URL</label><div class=\"input-action-row\"><input id=\"svila-url\" name=\"url\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" placeholder=\"https://app.svila.ai/videos/...\" value=\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 			var templ_7745c5c3_Var3 string
 			templ_7745c5c3_Var3, templ_7745c5c3_Err = templruntime.NewAttributeExpression(data.InitialURL).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/web/views/dashboard.templ`, Line: 33, Col: 31}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/web/views/dashboard.templ`, Line: 42, Col: 31}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var3)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, "\" required> <button type=\"button\" class=\"btn btn-secondary\" data-paste-target=\"svila-url\">Paste</button> <button type=\"button\" class=\"btn btn-ghost\" data-clear-target=\"svila-url\">Clear</button></div></div><details class=\"options-panel\"><summary>Options</summary><div class=\"options-body\"><div class=\"field\"><label for=\"job-title\">Title override</label> <input id=\"job-title\" name=\"title\" type=\"text\" maxlength=\"200\" placeholder=\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "\" required> <button type=\"button\" class=\"btn btn-secondary\" data-paste-target=\"svila-url\">Paste</button> <button type=\"button\" class=\"btn btn-ghost\" data-clear-target=\"svila-url\">Clear</button></div></div><details class=\"options-panel\"><summary>Options</summary><div class=\"options-body\"><div class=\"field\"><label for=\"job-title\">Title override</label> <input id=\"job-title\" name=\"title\" type=\"text\" maxlength=\"200\" placeholder=\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 			var templ_7745c5c3_Var4 string
 			templ_7745c5c3_Var4, templ_7745c5c3_Err = templruntime.NewAttributeExpression(data.Settings.DefaultTitleTemplate).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/web/views/dashboard.templ`, Line: 58, Col: 57}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/web/views/dashboard.templ`, Line: 67, Col: 57}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var4)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "\" value=\"\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "\" value=\"\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -72,50 +82,50 @@ func DashboardPage(data DashboardData) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "</div><div class=\"field\"><label for=\"job-description\">Description</label> <textarea id=\"job-description\" name=\"description\" maxlength=\"5000\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "</div><div class=\"field\"><label for=\"job-description\">Description</label> <textarea id=\"job-description\" name=\"description\" maxlength=\"5000\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 			var templ_7745c5c3_Var5 string
 			templ_7745c5c3_Var5, templ_7745c5c3_Err = templ.JoinStringErrs(data.Settings.DefaultDescription)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/web/views/dashboard.templ`, Line: 65, Col: 109}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/web/views/dashboard.templ`, Line: 74, Col: 109}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var5))
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "</textarea></div><div class=\"field-grid\"><div class=\"field\"><label for=\"job-privacy\">Privacy</label> <select id=\"job-privacy\" name=\"privacy_status\"><option value=\"private\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 7, "</textarea></div><div class=\"field-grid\"><div class=\"field\"><label for=\"job-privacy\">Privacy</label> <select id=\"job-privacy\" name=\"privacy_status\"><option value=\"private\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 			if data.Settings.DefaultPrivacy == "private" {
-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, " selected")
-				if templ_7745c5c3_Err != nil {
-					return templ_7745c5c3_Err
-				}
-			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 7, ">Private</option> <option value=\"unlisted\"")
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			if data.Settings.DefaultPrivacy == "unlisted" {
 				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, " selected")
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 9, ">Unlisted</option> <option value=\"public\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 9, ">Private</option> <option value=\"unlisted\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			if data.Settings.DefaultPrivacy == "public" {
+			if data.Settings.DefaultPrivacy == "unlisted" {
 				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, " selected")
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, ">Public</option></select></div><div class=\"field\"><label for=\"job-playlist\">Target playlist</label> <select id=\"job-playlist\" name=\"target_playlist_id\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, ">Unlisted</option> <option value=\"public\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			if data.Settings.DefaultPrivacy == "public" {
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, " selected")
+				if templ_7745c5c3_Err != nil {
+					return templ_7745c5c3_Err
+				}
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, ">Public</option></select></div><div class=\"field\"><label for=\"job-playlist\">Target playlist</label> <select id=\"job-playlist\" name=\"target_playlist_id\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -123,17 +133,17 @@ func DashboardPage(data DashboardData) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, "</select></div></div><label class=\"toggle-row\"><span class=\"toggle-copy\"><span class=\"toggle-title\">Download only (skip YouTube)</span> <span class=\"field-hint\">Remuxes lossless MP4 locally; upload later anytime.</span></span> <input class=\"toggle-switch\" type=\"checkbox\" name=\"download_only\" value=\"1\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "</select></div></div><label class=\"toggle-row\"><span class=\"toggle-copy\"><span class=\"toggle-title\">Download only (skip YouTube)</span> <span class=\"field-hint\">Remuxes lossless MP4 locally; upload later anytime.</span></span> <input class=\"toggle-switch\" type=\"checkbox\" name=\"download_only\" value=\"1\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 			if !data.Settings.DefaultUploadEnabled {
-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, " checked")
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, " checked")
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "></label></div></details><div id=\"transfer-feedback\"></div><div class=\"actions-end\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "></label></div></details><div id=\"transfer-feedback\"></div><div class=\"actions-end\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -141,7 +151,7 @@ func DashboardPage(data DashboardData) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "</div></form></section><section id=\"active-jobs-section\" aria-labelledby=\"active-heading\" sse-swap=\"jobs-active\" hx-swap=\"innerHTML settle:0ms\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "</div></form></section><section id=\"active-jobs-section\" aria-labelledby=\"active-heading\" sse-swap=\"jobs-active\" hx-swap=\"innerHTML settle:0ms\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -149,7 +159,7 @@ func DashboardPage(data DashboardData) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "</section><section id=\"history-jobs-section\" aria-labelledby=\"history-heading\" sse-swap=\"jobs-history\" hx-swap=\"innerHTML settle:0ms\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "</section><section id=\"history-jobs-section\" aria-labelledby=\"history-heading\" sse-swap=\"jobs-history\" hx-swap=\"innerHTML settle:0ms\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -157,7 +167,7 @@ func DashboardPage(data DashboardData) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "</section></div>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "</section></div>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}

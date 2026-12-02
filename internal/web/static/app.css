@@ -1176,3 +1176,34 @@ details.options-panel .options-body {
   align-items: center;
   gap: 10px;
 }
+
+/* Recommended match banner on Transfers */
+#recommendations-slot:empty {
+  display: none;
+}
+
+.recommendation-card {
+  border-color: color-mix(in srgb, var(--accent-blue) 35%, var(--border-hairline));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent-blue-soft) 55%, var(--bg-surface)) 0%,
+    var(--bg-surface) 100%
+  );
+}
+
+.recommendation-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recommendation-item {
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.recommendation-item-primary {
+  border-color: color-mix(in srgb, var(--accent-blue) 28%, var(--border-hairline));
+}

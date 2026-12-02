@@ -700,7 +700,10 @@ func activeSortTier(j db.Job) int {
 	if j.Status == db.JobStatusQueued {
 		return 1
 	}
-	return 2
+	if j.Status == db.JobStatusWaitingSvila {
+		return 2
+	}
+	return 3
 }
 
 func queuePosOrMax(j db.Job) int {

@@ -12,6 +12,7 @@ var (
 	ErrInvalidVideoURL = errors.New("enter a valid Svila video URL (https://app.svila.ai/videos/<id> or https://app.smartcourt.ai/videos/<id>)")
 	ErrInvalidPlaylistURL = errors.New("svila did not return a trusted modified_playlist.m3u8 URL")
 	ErrPlaylistNotReady = errors.New("this video is not ready yet: modified_playlist.m3u8 was not found")
+	ErrRecordingActive = errors.New("recording is still active on Svila and has not finished yet")
 	ErrMissingCredentials = errors.New("svila credentials are missing")
 	ErrAuthFailed = errors.New("svila authentication failed")
 	ErrVideoNotFound = errors.New("svila video was not found")

@@ -1369,3 +1369,275 @@ func TestLibraryColdArchiveDisplayAndLocalJobPrecedence(t *testing.T) {
 		t.Fatalf("unexpected JSON for cold_downloaded: %+v", it)
 	}
 }
+
+func TestMatchRecommendationsOneClickStartWaitAndDismiss(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
+
+	t10mAgo := fixedNow.Add(-10 * time.Minute)
+	t1hAgo := fixedNow.Add(-1 * time.Hour)
+	t2hAgo := fixedNow.Add(-2 * time.Hour)
+	t3hAgo := fixedNow.Add(-3 * time.Hour)
+	t4hAgo := fixedNow.Add(-4 * time.Hour)
+	t30hAgo := fixedNow.Add(-30 * time.Hour)
+
+	var libErr atomic.Value
+	libErr.Store("")
+
+	libStub := &testLibraryStub{
+		fn: func(ctx context.Context, creds svila.Credentials, opts svila.LibraryListOptions) (*svila.LibraryResult, error) {
+			if msg := libErr.Load().(string); msg != "" {
+				return nil, errors.New(msg)
+			}
+			if !opts.IncludeActive {
+				t.Errorf("expected IncludeActive=true when fetching recommendations")
+			}
+			return &svila.LibraryResult{
+				Items: []svila.LibraryItem{
+					{
+						VideoID:      "rec_active_01",
+						CanonicalURL: "https://app.svila.ai/videos/rec_active_01",
+						Playable:     false,
+						Status:       "ACTIVE",
+						MatchDate:    "2026-12-02",
+						ClubName:     "Sava Padel",
+						CourtName:    "Court 1",
+						StartTime:    &t10mAgo,
+						Metadata:     svila.MatchMetadata{VideoID: "rec_active_01", Status: "ACTIVE", ClubName: "Sava Padel", CourtName: "Court 1", StartTime: &t10mAgo},
+					},
+					{
+						VideoID:         "rec_ready_02",
+						CanonicalURL:    "https://app.svila.ai/videos/rec_ready_02",
+						Playable:        true,
+						Status:          "COMPLETED",
+						MatchDate:       "2026-12-02",
+						ClubName:        "Sava Padel",
+						CourtName:       "Court 2",
+						DurationSeconds: 4500,
+						StartTime:       &t1hAgo,
+						Metadata:        svila.MatchMetadata{VideoID: "rec_ready_02", Status: "COMPLETED", ClubName: "Sava Padel", CourtName: "Court 2", DurationSeconds: 4500, StartTime: &t1hAgo},
+					},
+					{
+						VideoID:      "rec_shared_03",
+						CanonicalURL: "https://app.svila.ai/videos/rec_shared_03",
+						Playable:     true,
+						Status:       "COMPLETED",
+						Shared:       true,
+						MatchDate:    "2026-12-02",
+						ClubName:     "Partner Club",
+						CourtName:    "Center",
+						StartTime:    &t2hAgo,
+						Metadata:     svila.MatchMetadata{VideoID: "rec_shared_03", SessionName: "Partner Match", Status: "COMPLETED", ClubName: "Partner Club", CourtName: "Center", StartTime: &t2hAgo},
+					},
+					{
+						VideoID:      "rec_fourth_04",
+						CanonicalURL: "https://app.svila.ai/videos/rec_fourth_04",
+						Playable:     true,
+						Status:       "COMPLETED",
+						MatchDate:    "2026-12-02",
+						StartTime:    &t3hAgo,
+						Metadata:     svila.MatchMetadata{VideoID: "rec_fourth_04", SessionName: "Fourth Today", Status: "COMPLETED", StartTime: &t3hAgo},
+					},
+					{
+						VideoID:      "rec_existing_05",
+						CanonicalURL: "https://app.svila.ai/videos/rec_existing_05",
+						Playable:     true,
+						Status:       "COMPLETED",
+						MatchDate:    "2026-12-02",
+						StartTime:    &t4hAgo,
+						Metadata:     svila.MatchMetadata{VideoID: "rec_existing_05", Status: "COMPLETED", StartTime: &t4hAgo},
+					},
+					{
+						VideoID:            "rec_cold_06",
+						CanonicalURL:       "https://app.svila.ai/videos/rec_cold_06",
+						Playable:           false,
+						Status:             "COMPLETED",
+						MediaStorageStatus: "COLD",
+						MatchDate:          "2026-12-02",
+						StartTime:          &t4hAgo,
+						Metadata:           svila.MatchMetadata{VideoID: "rec_cold_06", MediaStorageStatus: "COLD", StartTime: &t4hAgo},
+					},
+					{
+						VideoID:      "rec_old_07",
+						CanonicalURL: "https://app.svila.ai/videos/rec_old_07",
+						Playable:     true,
+						Status:       "COMPLETED",
+						MatchDate:    "2026-12-01",
+						StartTime:    &t30hAgo,
+						Metadata:     svila.MatchMetadata{VideoID: "rec_old_07", Status: "COMPLETED", StartTime: &t30hAgo},
+					},
+				},
+			}, nil
+		},
+	}
+
+	env := newTestEnvWith(t, testEnvOptions{
+		setup: func(_ *testEnv, _ *jobs.ManagerConfig, deps *Dependencies) {
+			deps.Library = libStub
+			deps.Now = func() time.Time { return fixedNow }
+		},
+	})
+	cookie := env.loginCookie(t, "owner", "correct-padel-password")
+
+	// Before Svila credentials are configured, dashboard omits recommendations slot and partial returns empty.
+	reqDashNoCreds := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqDashNoCreds.AddCookie(cookie)
+	recDashNoCreds := httptest.NewRecorder()
+	env.server.ServeHTTP(recDashNoCreds, reqDashNoCreds)
+	if strings.Contains(recDashNoCreds.Body.String(), `id="recommendations-slot"`) {
+		t.Fatal("expected dashboard to omit recommendations slot when Svila credentials are not configured")
+	}
+
+	// Configure Svila credentials directly in DB and seed an existing failed job for rec_existing_05.
+	st, err := env.store.GetUserSettings(ctx, env.owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SvilaEmail = "player@svila.test"
+	st.SvilaPasswordEnc, err = env.sealer.EncryptString("svila-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.UpdateUserSettings(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	existingJob, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:       env.owner.ID,
+		SourceURL:    "https://app.svila.ai/videos/rec_existing_05",
+		SvilaVideoID: "rec_existing_05",
+		Title:        "Already Handled",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.UpdateJobStage(ctx, existingJob.ID, db.JobStatusFailed, "prev fail", "{}", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dashboard now renders the async recommendations loader slot.
+	reqDash := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqDash.AddCookie(cookie)
+	recDash := httptest.NewRecorder()
+	env.server.ServeHTTP(recDash, reqDash)
+	if !strings.Contains(recDash.Body.String(), `hx-get="/partials/recommendations"`) {
+		t.Fatalf("expected dashboard to include async recommendations loader")
+	}
+
+	// GET /api/recommendations returns top 3 eligible matches from last 24h (active + ready + shared).
+	reqAPI := httptest.NewRequest(http.MethodGet, "/api/recommendations", nil)
+	reqAPI.AddCookie(cookie)
+	recAPI := httptest.NewRecorder()
+	env.server.ServeHTTP(recAPI, reqAPI)
+	if recAPI.Code != http.StatusOK {
+		t.Fatalf("GET /api/recommendations expected 200, got %d", recAPI.Code)
+	}
+	var recResp struct {
+		Items []recommendationItemJSON `json:"items"`
+	}
+	if err := json.Unmarshal(recAPI.Body.Bytes(), &recResp); err != nil {
+		t.Fatalf("decode recommendations API: %v", err)
+	}
+	if len(recResp.Items) != 3 {
+		t.Fatalf("expected 3 recommendations, got %d: %+v", len(recResp.Items), recResp.Items)
+	}
+	if recResp.Items[0].VideoID != "rec_active_01" || !recResp.Items[0].IsActiveRecording || recResp.Items[0].Playable || recResp.Items[0].StatusLabel != "Recording on Svila" {
+		t.Fatalf("unexpected first recommendation: %+v", recResp.Items[0])
+	}
+	if recResp.Items[1].VideoID != "rec_ready_02" || !recResp.Items[1].Playable {
+		t.Fatalf("unexpected second recommendation: %+v", recResp.Items[1])
+	}
+	if recResp.Items[2].VideoID != "rec_shared_03" || !recResp.Items[2].Shared {
+		t.Fatalf("unexpected third recommendation: %+v", recResp.Items[2])
+	}
+
+	// GET /partials/recommendations renders Transfer when ready, Start transfer, and Dismiss controls.
+	reqPartial := httptest.NewRequest(http.MethodGet, "/partials/recommendations", nil)
+	reqPartial.AddCookie(cookie)
+	reqPartial.Header.Set("HX-Request", "true")
+	recPartial := httptest.NewRecorder()
+	env.server.ServeHTTP(recPartial, reqPartial)
+	partialHTML := recPartial.Body.String()
+	for _, want := range []string{"3 new matches detected", "Recording on Svila", "Transfer when ready", "Start transfer", "Partner Match", "Dismiss"} {
+		if !strings.Contains(partialHTML, want) {
+			t.Fatalf("recommendations partial missing %q: %s", want, partialHTML)
+		}
+	}
+
+	// 1-click Start transfer on playable match rec_ready_02 -> 201 + OOB active jobs + removed from recommendations.
+	startForm := url.Values{
+		"url":      {"https://app.svila.ai/videos/rec_ready_02"},
+		"video_id": {"rec_ready_02"},
+	}
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/recommendations/start", strings.NewReader(startForm.Encode()))
+	reqStart.AddCookie(cookie)
+	reqStart.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqStart.Header.Set("HX-Request", "true")
+	recStart := httptest.NewRecorder()
+	env.server.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusCreated {
+		t.Fatalf("POST /api/recommendations/start expected 201, got %d (%s)", recStart.Code, recStart.Body.String())
+	}
+	startBody := recStart.Body.String()
+	if strings.Contains(startBody, `id="recommendation-rec_ready_02"`) {
+		t.Fatalf("started match must be removed from recommendations: %s", startBody)
+	}
+	if !strings.Contains(startBody, `id="active-jobs-section"`) {
+		t.Fatalf("expected OOB active jobs section update after starting recommendation")
+	}
+
+	// 1-click Transfer when ready on ACTIVE match rec_active_01 -> creates waiting_svila job.
+	waitForm := url.Values{
+		"url":            {"https://app.svila.ai/videos/rec_active_01"},
+		"video_id":       {"rec_active_01"},
+		"wait_for_svila": {"1"},
+	}
+	reqWait := httptest.NewRequest(http.MethodPost, "/api/recommendations/start", strings.NewReader(waitForm.Encode()))
+	reqWait.AddCookie(cookie)
+	reqWait.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqWait.Header.Set("HX-Request", "true")
+	recWait := httptest.NewRecorder()
+	env.server.ServeHTTP(recWait, reqWait)
+	if recWait.Code != http.StatusCreated {
+		t.Fatalf("POST /api/recommendations/start (wait) expected 201, got %d (%s)", recWait.Code, recWait.Body.String())
+	}
+	waitBody := recWait.Body.String()
+	if !strings.Contains(waitBody, "Waiting for Svila") || strings.Contains(waitBody, `id="recommendation-rec_active_01"`) {
+		t.Fatalf("expected Waiting for Svila badge and removal from recommendations: %s", waitBody)
+	}
+
+	// Dismiss rec_shared_03 -> persists in SQLite so it never returns on recommendations, but still appears in /library.
+	disForm := url.Values{"video_id": {"rec_shared_03"}}
+	reqDis := httptest.NewRequest(http.MethodPost, "/api/recommendations/dismiss", strings.NewReader(disForm.Encode()))
+	reqDis.AddCookie(cookie)
+	reqDis.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqDis.Header.Set("HX-Request", "true")
+	recDis := httptest.NewRecorder()
+	env.server.ServeHTTP(recDis, reqDis)
+	if recDis.Code != http.StatusOK || strings.Contains(recDis.Body.String(), "Partner Match") {
+		t.Fatalf("expected dismissed match removed from recommendations, got %d (%s)", recDis.Code, recDis.Body.String())
+	}
+	// Fourth eligible match today (rec_fourth_04) now surfaces cleanly!
+	if !strings.Contains(recDis.Body.String(), "Fourth Today") {
+		t.Fatalf("expected remaining eligible match rec_fourth_04 to appear, got: %s", recDis.Body.String())
+	}
+
+	// Verify /library still shows dismissed rec_shared_03 as queueable AND shows Waiting for Svila on rec_active_01.
+	reqLib := httptest.NewRequest(http.MethodGet, "/library", nil)
+	reqLib.AddCookie(cookie)
+	recLib := httptest.NewRecorder()
+	env.server.ServeHTTP(recLib, reqLib)
+	libHTML := recLib.Body.String()
+	if !strings.Contains(libHTML, "Partner Match") || !strings.Contains(libHTML, "Waiting for Svila") {
+		t.Fatalf("expected /library to show dismissed Partner Match and Waiting for Svila badge")
+	}
+
+	// Svila failure stays silently hidden on /partials/recommendations (HTTP 200, empty HTML).
+	libErr.Store("svila temporary outage")
+	reqErr := httptest.NewRequest(http.MethodGet, "/partials/recommendations?refresh=1", nil)
+	reqErr.AddCookie(cookie)
+	recErr := httptest.NewRecorder()
+	env.server.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusOK || strings.TrimSpace(recErr.Body.String()) != "" {
+		t.Fatalf("expected silent empty 200 on Svila error, got %d %q", recErr.Code, recErr.Body.String())
+	}
+}

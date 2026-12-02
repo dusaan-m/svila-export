@@ -508,3 +508,100 @@ func TestListJobsByUserAndSvilaIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestDismissedRecommendationsAndWaitingSvilaLifecycle(t *testing.T) {
+	ctx := context.Background()
+	store, owner, other := openTestDBWithUsers(t)
+
+	// Dismissed recommendations are idempotent and user-isolated.
+	now := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
+	if err := store.DismissRecommendation(ctx, owner.ID, "vid_rec_01", now); err != nil {
+		t.Fatalf("DismissRecommendation: %v", err)
+	}
+	if err := store.DismissRecommendation(ctx, owner.ID, "vid_rec_01", now.Add(time.Minute)); err != nil {
+		t.Fatalf("DismissRecommendation idempotent: %v", err)
+	}
+	if err := store.DismissRecommendation(ctx, other.ID, "vid_rec_02", now); err != nil {
+		t.Fatalf("DismissRecommendation other: %v", err)
+	}
+
+	dismissed, err := store.ListDismissedRecommendations(ctx, owner.ID, []string{"vid_rec_01", "vid_rec_02", "vid_rec_03"})
+	if err != nil {
+		t.Fatalf("ListDismissedRecommendations: %v", err)
+	}
+	if !dismissed["vid_rec_01"] || dismissed["vid_rec_02"] || dismissed["vid_rec_03"] {
+		t.Fatalf("unexpected dismissed map for owner: %+v", dismissed)
+	}
+
+	// WaitForSvila job starts in waiting_svila with nil queue position, is editable, and blocks duplicates.
+	waiting, err := store.CreateJobChecked(ctx, CreateJobParams{
+		UserID:        owner.ID,
+		SourceURL:     "https://app.svila.ai/videos/vid_wait_01",
+		SvilaVideoID:  "vid_wait_01",
+		PrivacyStatus: "private",
+		UploadEnabled: true,
+		WaitForSvila:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateJobChecked WaitForSvila: %v", err)
+	}
+	if waiting.Status != JobStatusWaitingSvila || waiting.QueuePosition != nil || !waiting.IsActive() || !waiting.IsInFlightTransfer() || !waiting.IsEditable() || !waiting.IsCancellable() {
+		t.Fatalf("unexpected waiting_svila job: %+v", waiting)
+	}
+
+	if _, err := store.CreateJobChecked(ctx, CreateJobParams{
+		UserID:       owner.ID,
+		SourceURL:    "https://app.svila.ai/videos/vid_wait_01",
+		SvilaVideoID: "vid_wait_01",
+	}, true); err == nil {
+		t.Fatal("expected duplicate active conflict for waiting_svila job")
+	}
+
+	edited, err := store.UpdateJobMetadata(ctx, owner.ID, waiting.ID, "My Match", "Desc", "unlisted", "PL_1")
+	if err != nil || edited.Title != "My Match" || edited.PrivacyStatus != "unlisted" {
+		t.Fatalf("UpdateJobMetadata on waiting_svila failed: edited=%+v err=%v", edited, err)
+	}
+
+	// Recovery returns waiting_svila jobs without mutating their status.
+	recov, err := store.RecoverInProgressJobs(ctx, nil, nil)
+	if err != nil {
+		t.Fatalf("RecoverInProgressJobs: %v", err)
+	}
+	if len(recov.ResumeWaitingSvilaJobs) != 1 || recov.ResumeWaitingSvilaJobs[0].ID != waiting.ID {
+		t.Fatalf("expected waiting_svila job in recovery, got %+v", recov.ResumeWaitingSvilaJobs)
+	}
+
+	// TransitionWaitingSvilaToQueued preserves edited title and assigns queue position.
+	dur := 3600.0
+	queued, err := store.TransitionWaitingSvilaToQueued(
+		ctx,
+		waiting.ID,
+		"https://cdn2.smartcourt.ai/club/2026-12-02/vid_wait_01/modified_playlist.m3u8",
+		"2026-12-02",
+		`{"clubName":"Padel Club"}`,
+		&dur,
+		func(cur string) string { return cur },
+		"Ready!",
+	)
+	if err != nil {
+		t.Fatalf("TransitionWaitingSvilaToQueued: %v", err)
+	}
+	if queued.Status != JobStatusQueued || queued.QueuePosition == nil || *queued.QueuePosition != 1 || queued.Title != "My Match" || queued.PlaylistURL == "" {
+		t.Fatalf("unexpected transitioned job: %+v", queued)
+	}
+
+	// CancelWaitingSvilaJob cancels a waiting job cleanly.
+	w2, err := store.CreateJobChecked(ctx, CreateJobParams{
+		UserID:       owner.ID,
+		SourceURL:    "https://app.svila.ai/videos/vid_wait_02",
+		SvilaVideoID: "vid_wait_02",
+		WaitForSvila: true,
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateJobChecked w2: %v", err)
+	}
+	cancelled, err := store.CancelWaitingSvilaJob(ctx, owner.ID, w2.ID, "Cancelled by user.")
+	if err != nil || cancelled.Status != JobStatusCancelled {
+		t.Fatalf("CancelWaitingSvilaJob failed: job=%+v err=%v", cancelled, err)
+	}
+}

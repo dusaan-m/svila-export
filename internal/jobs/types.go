@@ -234,6 +234,7 @@ type CreateJobInput struct {
 	HasPlaylist      bool
 	HasUploadEnabled bool
 	UploadEnabled    bool
+	WaitForSvila     bool
 	Force            bool
 }
 
@@ -262,10 +263,11 @@ type Event struct {
 }
 
 type RecoverySummary struct {
-	RequeuedCount       int
-	ReadyCount          int
-	FailedCount         int
-	ResumedYouTubeCount int
+	RequeuedCount            int
+	ReadyCount               int
+	FailedCount              int
+	ResumedYouTubeCount      int
+	ResumedWaitingSvilaCount int
 }
 
 type DiskUsage struct {

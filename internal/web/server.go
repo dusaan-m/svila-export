@@ -151,6 +151,10 @@ func (s *Server) routes() chi.Router {
 		authed.Use(s.sessions.RequireAuth)
 
 		authed.Get("/", s.handleDashboard)
+		authed.Get("/partials/recommendations", s.handleRecommendationsPartial)
+		authed.Get("/api/recommendations", s.handleRecommendationsAPI)
+		authed.Post("/api/recommendations/start", s.handleRecommendationStart)
+		authed.Post("/api/recommendations/dismiss", s.handleRecommendationDismiss)
 		authed.Get("/library", s.handleLibrary)
 		authed.Get("/partials/library", s.handleLibraryPartial)
 		authed.Get("/api/library", s.handleLibraryAPI)
@@ -397,13 +401,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	initialURL := extractShareURL(r.URL.Query().Get("url"), r.URL.Query().Get("text"))
 
 	s.renderTempl(w, r, http.StatusOK, views.DashboardPage(views.DashboardData{
-		Meta:          s.buildPageMeta("Transfers", "transfers", user, settings),
-		InitialURL:    initialURL,
-		Settings:      *settings,
-		Playlists:     playlists,
-		PlaylistError: plErr,
-		ActiveJobs:    active,
-		HistoryJobs:   history,
+		Meta:            s.buildPageMeta("Transfers", "transfers", user, settings),
+		InitialURL:      initialURL,
+		SvilaConfigured: strings.TrimSpace(settings.SvilaEmail) != "" && len(settings.SvilaPasswordEnc) > 0,
+		Settings:        *settings,
+		Playlists:       playlists,
+		PlaylistError:   plErr,
+		ActiveJobs:      active,
+		HistoryJobs:     history,
 	}))
 }
 

@@ -838,4 +838,84 @@ func TestClientListRecordings(t *testing.T) {
 			t.Fatalf("expected MatchDate=2026-06-30 derived from recordingSessionUrl, got %q", item.MatchDate)
 		}
 	})
+
+	t.Run("include_active_returns_active_unplayable_and_excludes_upcoming", func(t *testing.T) {
+		var sawOwnedNoActiveExclude bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/accounts:signInWithPassword" {
+				_, _ = w.Write([]byte(`{"idToken":"tok-lib","localId":"uid-owner","email":"u@example.com","expiresIn":"3600"}`))
+				return
+			}
+			if r.URL.Path == "/v1/projects/p/databases/(default)/documents/recordingSessions/activeVid01" {
+				_, _ = w.Write([]byte(`{
+					"name": "projects/p/databases/(default)/documents/recordingSessions/activeVid01",
+					"fields": {
+						"status": {"stringValue": "ACTIVE"},
+						"recordingSessionUrl": {"stringValue": "` + samplePlaylistURL + `"}
+					}
+				}`))
+				return
+			}
+			bodyBytes, _ := io.ReadAll(r.Body)
+			bodyStr := string(bodyBytes)
+			if strings.Contains(bodyStr, `"fieldPath":"userId"`) {
+				sawOwnedNoActiveExclude = !strings.Contains(bodyStr, `"ACTIVE"`)
+				_, _ = w.Write([]byte(`[
+					{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/activeVid01","fields":{
+						"status":{"stringValue":"ACTIVE"},
+						"recordingSessionUrl":{"stringValue":"` + samplePlaylistURL + `"},
+						"startTime":{"integerValue":"1782907200000"},
+						"clubName":{"stringValue":"Live Club"}
+					}}},
+					{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/upcomingVid01","fields":{
+						"status":{"stringValue":"UPCOMING"},
+						"startTime":{"integerValue":"1782914400000"}
+					}}}
+				]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[
+				{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/sharedUpcoming","fields":{
+					"status":{"stringValue":"UPCOMING"}
+				}}},
+				{"document":{"name":"projects/p/databases/(default)/documents/recordingSessions/sharedActive01","fields":{
+					"status":{"stringValue":"ACTIVE"},
+					"startTime":{"integerValue":"1782903600000"}
+				}}}
+			]`))
+		}))
+		defer srv.Close()
+
+		client := NewClient(ClientOptions{
+			ProjectID:        "p",
+			IdentityBaseURL:  srv.URL + "/v1",
+			FirestoreBaseURL: srv.URL + "/v1",
+			HTTPClient:       srv.Client(),
+			Now:              func() time.Time { return fixedNow },
+		})
+
+		res, err := client.ListRecordings(context.Background(), Credentials{Email: "u@example.com", Password: "pw"}, LibraryListOptions{
+			IncludeActive: true,
+		})
+		if err != nil {
+			t.Fatalf("ListRecordings IncludeActive failed: %v", err)
+		}
+		if !sawOwnedNoActiveExclude {
+			t.Fatal("expected IncludeActive query not to exclude ACTIVE in Firestore NOT_IN")
+		}
+		if len(res.Items) != 2 {
+			t.Fatalf("expected 2 ACTIVE items (UPCOMING excluded), got %d: %+v", len(res.Items), res.Items)
+		}
+		if res.Items[0].VideoID != "activeVid01" || !res.Items[0].IsActiveRecording() || res.Items[0].Playable || res.Items[0].PlaylistURL != "" {
+			t.Fatalf("expected activeVid01 to be active and unplayable, got %+v", res.Items[0])
+		}
+		if res.Items[1].VideoID != "sharedActive01" || !res.Items[1].Shared || !res.Items[1].IsActiveRecording() || res.Items[1].Playable {
+			t.Fatalf("expected sharedActive01 to be shared active and unplayable, got %+v", res.Items[1])
+		}
+
+		// ResolveVideo must reject ACTIVE recordings with ErrRecordingActive even if a URL field is present.
+		if _, err := client.ResolveVideo(context.Background(), Credentials{Email: "u@example.com", Password: "pw"}, "https://app.svila.ai/videos/activeVid01", ResolveOptions{}); !errors.Is(err, ErrRecordingActive) {
+			t.Fatalf("expected ErrRecordingActive for ACTIVE session, got %v", err)
+		}
+	})
 }

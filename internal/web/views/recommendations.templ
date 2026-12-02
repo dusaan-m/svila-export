@@ -1,0 +1,133 @@
+package views
+
+import "fmt"
+
+func recommendationsHeading(items []RecommendationItemViewModel) string {
+	if len(items) == 1 {
+		if items[0].Item.Playable {
+			return "New match ready to transfer"
+		}
+		return "New match detected on Svila"
+	}
+	return fmt.Sprintf("%d new matches detected", len(items))
+}
+
+func recommendationsSubtitle(items []RecommendationItemViewModel, defaultUploadEnabled bool) string {
+	if len(items) == 1 && !items[0].Item.Playable {
+		return "One tap to watch Svila and start automatically once processing finishes."
+	}
+	if defaultUploadEnabled {
+		return "One tap to download and upload with your default YouTube settings."
+	}
+	return "One tap to start downloading with your default settings."
+}
+
+templ RecommendationsCard(data RecommendationsData) {
+	if len(data.Items) > 0 {
+		<section class="card recommendation-card" aria-labelledby="recommendations-heading">
+			<div class="card-header">
+				<div>
+					<h2 id="recommendations-heading" class="card-title">{ recommendationsHeading(data.Items) }</h2>
+					<p class="card-subtitle">{ recommendationsSubtitle(data.Items, data.DefaultUploadEnabled) }</p>
+				</div>
+				<span class="chip chip-blue">
+					<span class="chip-dot"></span>
+					Recent
+				</span>
+			</div>
+			<div class="recommendation-list">
+				for idx, vm := range data.Items {
+					@RecommendationItem(vm, idx == 0, data.DefaultUploadEnabled)
+				}
+			</div>
+		</section>
+	}
+}
+
+templ RecommendationItem(vm RecommendationItemViewModel, primary bool, defaultUploadEnabled bool) {
+	<article
+		id={ "recommendation-" + vm.Item.VideoID }
+		class={ "recommendation-item", templ.KV("recommendation-item-primary", primary) }
+	>
+		<div class="library-item-row">
+			if vm.ThumbnailURL != "" {
+				<img class="library-thumb" src={ vm.ThumbnailURL } alt="" loading="lazy"/>
+			}
+			<div class="library-card-body">
+				<div class="library-card-top">
+					<div class="job-title-block">
+						<h3 class="card-title">{ vm.DisplayTitle }</h3>
+						if vm.SummaryLine != "" || vm.RelativeTime != "" {
+							<p class="card-subtitle tabular-nums">
+								if vm.RelativeTime != "" {
+									<span>{ vm.RelativeTime }</span>
+									if vm.SummaryLine != "" {
+										<span> · </span>
+									}
+								}
+								if vm.SummaryLine != "" {
+									<span>{ vm.SummaryLine }</span>
+								}
+							</p>
+						}
+					</div>
+					<div class="library-badges">
+						if vm.Item.Shared {
+							<span class="chip chip-neutral">Shared</span>
+						}
+						if vm.StatusLabel != "" {
+							<span class={ "chip", vm.StatusClass, templ.KV("is-pulsing", vm.StatusPulse) }>
+								<span class="chip-dot"></span>
+								{ vm.StatusLabel }
+							</span>
+						}
+					</div>
+				</div>
+				<div class="job-actions">
+					<form
+						method="post"
+						action="/api/recommendations/start"
+						hx-post="/api/recommendations/start"
+						hx-target="#recommendations-slot"
+						hx-swap="innerHTML"
+						style="display: inline-flex;"
+					>
+						<input type="hidden" name="url" value={ vm.Item.CanonicalURL }/>
+						<input type="hidden" name="video_id" value={ vm.Item.VideoID }/>
+						if !vm.Item.Playable {
+							<input type="hidden" name="wait_for_svila" value="1"/>
+							<button type="submit" class="btn btn-primary btn-compact">Transfer when ready</button>
+						} else if defaultUploadEnabled {
+							<button type="submit" class="btn btn-primary btn-compact">Start transfer</button>
+						} else {
+							<button type="submit" class="btn btn-primary btn-compact">Start download</button>
+						}
+					</form>
+					<form
+						method="post"
+						action="/api/recommendations/dismiss"
+						hx-post="/api/recommendations/dismiss"
+						hx-target="#recommendations-slot"
+						hx-swap="innerHTML"
+						style="display: inline-flex;"
+					>
+						<input type="hidden" name="video_id" value={ vm.Item.VideoID }/>
+						<button type="submit" class="btn btn-ghost btn-compact">Dismiss</button>
+					</form>
+				</div>
+			</div>
+		</div>
+	</article>
+}
+
+templ RecommendationsStartHTMXResponse(recs RecommendationsData, active, history []JobViewModel) {
+	@RecommendationsCard(recs)
+	@DashboardJobsOOB(active, history, true, false)
+}
+
+templ RecommendationsDuplicateHTMXResponse(recs RecommendationsData, alertTone, alertTitle, alertDetail string) {
+	@RecommendationsCard(recs)
+	<div id="transfer-feedback" hx-swap-oob="innerHTML">
+		@TransferAlert(alertTone, alertTitle, alertDetail)
+	</div>
+}

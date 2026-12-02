@@ -33,6 +33,8 @@ type libraryQueuePayload struct {
 	VideoIDCamel string `json:"videoId"`
 	Title        string `json:"title"`
 	Force        bool   `json:"force"`
+	WaitForSvila bool   `json:"wait_for_svila"`
+	WaitCamel    bool   `json:"waitForSvila"`
 	DownloadOnly *bool  `json:"download_only"`
 	DownloadCaml *bool  `json:"downloadOnly"`
 }
@@ -59,10 +61,21 @@ type libraryItemJSON struct {
 }
 
 func (s *Server) getCachedLibrary(userID string, limit int) (*svila.LibraryResult, time.Time, bool) {
+	return s.getCachedLibraryWithMaxAge(userID, limit, libraryCacheTTL)
+}
+
+func (s *Server) getCachedLibraryWithMaxAge(userID string, limit int, maxAge time.Duration) (*svila.LibraryResult, time.Time, bool) {
 	s.libCacheMu.RLock()
 	entry, ok := s.libCache[userID]
 	s.libCacheMu.RUnlock()
-	if !ok || !s.now().Before(entry.expiresAt) || entry.result == nil {
+	if !ok || entry.result == nil {
+		return nil, time.Time{}, false
+	}
+	now := s.now()
+	if !now.Before(entry.expiresAt) {
+		return nil, time.Time{}, false
+	}
+	if maxAge > 0 && now.Sub(entry.fetchedAt) >= maxAge {
 		return nil, time.Time{}, false
 	}
 	if limit > 0 && entry.limit > 0 && limit > entry.limit {
@@ -253,11 +266,15 @@ func (s *Server) handleLibraryQueue(w http.ResponseWriter, r *http.Request) {
 
 	if isHTMX(r) {
 		vm := s.buildLibraryItemFromDB(r.Context(), user.ID, created.SvilaVideoID, settings.DefaultTitleTemplate, *created)
+		alertTitle := "Queued transfer"
 		detail := "Added to the transfer queue."
-		if !created.UploadEnabled {
+		if created.Status == db.JobStatusWaitingSvila {
+			alertTitle = "Watching Svila"
+			detail = "Will start transferring automatically as soon as Svila finishes processing."
+		} else if !created.UploadEnabled {
 			detail = "Added to the transfer queue (Download only)."
 		}
-		s.renderTempl(w, r, http.StatusCreated, views.LibraryQueueHTMXResponse(vm, settings.DefaultUploadEnabled, "emerald", "Queued transfer", detail, created.ID))
+		s.renderTempl(w, r, http.StatusCreated, views.LibraryQueueHTMXResponse(vm, settings.DefaultUploadEnabled, "emerald", alertTitle, detail, created.ID))
 		return
 	}
 
@@ -325,7 +342,8 @@ func (s *Server) loadLibraryViewData(
 			Email:    settings.SvilaEmail,
 			Password: pass,
 		}, svila.LibraryListOptions{
-			Limit: limit,
+			Limit:         limit,
+			IncludeActive: true,
 		})
 		if fetchErr != nil {
 			if errors.Is(fetchErr, svila.ErrAuthFailed) || errors.Is(fetchErr, svila.ErrMissingCredentials) {
@@ -452,10 +470,17 @@ func buildLibraryItemViewModel(item svila.LibraryItem, relatedJobs []db.Job, tit
 
 	for _, j := range relatedJobs {
 		if j.IsInFlightTransfer() {
-			vm.StatusKind = "in_queue"
-			vm.BadgeLabel = "In Queue"
-			vm.BadgeClass = "chip-blue"
-			vm.BadgePulse = j.IsRunningTransfer()
+			if j.Status == db.JobStatusWaitingSvila {
+				vm.StatusKind = "waiting_svila"
+				vm.BadgeLabel = "Waiting for Svila"
+				vm.BadgeClass = "chip-amber"
+				vm.BadgePulse = true
+			} else {
+				vm.StatusKind = "in_queue"
+				vm.BadgeLabel = "In Queue"
+				vm.BadgeClass = "chip-blue"
+				vm.BadgePulse = j.IsRunningTransfer()
+			}
 			vm.ExistingJobID = j.ID
 			vm.StatusDetail = j.Message
 			if j.Status == db.JobStatusQueued && j.QueuePosition != nil && *j.QueuePosition > 0 {
@@ -509,9 +534,16 @@ func buildLibraryItemViewModel(item svila.LibraryItem, relatedJobs []db.Job, tit
 
 	if !item.Playable {
 		vm.StatusKind = "unavailable"
-		vm.BadgeLabel = "Processing on Svila"
-		vm.BadgeClass = "chip-neutral"
+		if item.IsActiveRecording() {
+			vm.BadgeLabel = "Recording on Svila"
+			vm.BadgeClass = "chip-amber"
+			vm.BadgePulse = true
+		} else {
+			vm.BadgeLabel = "Processing on Svila"
+			vm.BadgeClass = "chip-neutral"
+		}
 		vm.CanQueue = false
+		vm.CanWait = true
 		return vm
 	}
 
@@ -533,9 +565,10 @@ func parseLibraryQueueInput(w http.ResponseWriter, r *http.Request) (jobs.Create
 			targetURL = "https://app.svila.ai/videos/" + videoID
 		}
 		in := jobs.CreateJobInput{
-			URL:   targetURL,
-			Title: strings.TrimSpace(p.Title),
-			Force: p.Force,
+			URL:          targetURL,
+			Title:        strings.TrimSpace(p.Title),
+			Force:        p.Force,
+			WaitForSvila: p.WaitForSvila || p.WaitCamel,
 		}
 		if v := coalescePtr(p.DownloadOnly, p.DownloadCaml); v != nil {
 			in.HasUploadEnabled = true
@@ -554,9 +587,10 @@ func parseLibraryQueueInput(w http.ResponseWriter, r *http.Request) (jobs.Create
 		targetURL = "https://app.svila.ai/videos/" + videoID
 	}
 	in := jobs.CreateJobInput{
-		URL:   targetURL,
-		Title: strings.TrimSpace(r.FormValue("title")),
-		Force: isTruthyFlag(r.FormValue("force")),
+		URL:          targetURL,
+		Title:        strings.TrimSpace(r.FormValue("title")),
+		Force:        isTruthyFlag(r.FormValue("force")),
+		WaitForSvila: isTruthyFlag(r.FormValue("wait_for_svila")),
 	}
 	if r.PostForm.Has("download_only") {
 		in.HasUploadEnabled = true

@@ -146,6 +146,20 @@ templ LibraryItemCard(vm LibraryItemViewModel, defaultUploadEnabled bool) {
 								<button type="submit" class="btn btn-primary btn-compact">Queue download</button>
 							}
 						</form>
+					} else if vm.CanWait {
+						<form
+							method="post"
+							action="/api/library/queue"
+							hx-post="/api/library/queue"
+							hx-target={ "#library-item-" + vm.Item.VideoID }
+							hx-swap="outerHTML"
+							style="display: inline-flex;"
+						>
+							<input type="hidden" name="url" value={ vm.Item.CanonicalURL }/>
+							<input type="hidden" name="video_id" value={ vm.Item.VideoID }/>
+							<input type="hidden" name="wait_for_svila" value="1"/>
+							<button type="submit" class="btn btn-primary btn-compact">Transfer when ready</button>
+						</form>
 					}
 					if vm.ExistingJobID != "" {
 						<a class="btn btn-secondary btn-compact" href={ templ.SafeURL("/#job-" + vm.ExistingJobID) }>View transfer</a>
