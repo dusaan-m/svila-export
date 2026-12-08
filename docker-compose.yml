@@ -1,5 +1,8 @@
+name: svila-export
+
 services:
   svila-export:
+    image: svila-export:latest
     build:
       context: .
       dockerfile: Dockerfile

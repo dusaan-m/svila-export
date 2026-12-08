@@ -12,14 +12,11 @@ COPY . .
 RUN templ generate && \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/svila-export ./cmd/server
 
-FROM debian:bookworm-slim
+FROM alpine:3.21
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg ca-certificates tzdata && \
-    rm -rf /var/lib/apt/lists/*
-
-RUN groupadd --system svila && \
-    useradd --system --gid svila --home-dir /data --create-home svila && \
+RUN apk add --no-cache ffmpeg ca-certificates tzdata && \
+    addgroup -S svila && \
+    adduser -S -G svila -h /data svila && \
     mkdir -p /data/jobs && \
     chown -R svila:svila /data
 
