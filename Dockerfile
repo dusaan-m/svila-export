@@ -12,7 +12,7 @@ COPY . .
 RUN templ generate && \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/svila-export ./cmd/server
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk add --no-cache ffmpeg ca-certificates tzdata && \
     addgroup -S svila && \
