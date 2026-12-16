@@ -17,7 +17,7 @@ var (
 	ErrAuthFailed = errors.New("svila authentication failed")
 	ErrVideoNotFound = errors.New("svila video was not found")
 	ErrAccessDenied = errors.New("svila denied access to this recording")
-	ErrColdArchived = errors.New("recording is in Svila cold archive and must be restored in Svila before downloading")
+	ErrColdArchived = errors.New("recording is in Svila cold archive. Email the video link to support@svila.ai to have it restored before downloading")
 )
 
 var (

@@ -286,8 +286,8 @@ func TestLibraryBrowserBadgesCachingAndQueue(t *testing.T) {
 		"Ready to upload",
 		"Processing on Svila",
 		"Cold archive",
-		"Restore this recording in Svila before downloading",
-		"Restore in Svila",
+		"Ask support@svila.ai to restore this recording",
+		"Email support",
 		"Finals Night",
 		"Shared matches omitted temporarily.",
 		"https://cdn.smartcourt.ai/thumb1.jpg",
@@ -303,7 +303,11 @@ func TestLibraryBrowserBadgesCachingAndQueue(t *testing.T) {
 	if !strings.Contains(coldCardHTML, "Cold archive") ||
 		!strings.Contains(coldCardHTML, "chip-amber-muted") ||
 		!strings.Contains(coldCardHTML, "library-item-archived") ||
-		!strings.Contains(coldCardHTML, "Restore in Svila") {
+		!strings.Contains(coldCardHTML, "mailto:support@svila.ai?") ||
+		!strings.Contains(coldCardHTML, url.QueryEscape("https://app.svila.ai/videos/vid_cold_07")) ||
+		!strings.Contains(coldCardHTML, "Copy request") ||
+		!strings.Contains(coldCardHTML, "View in Svila") ||
+		strings.Contains(coldCardHTML, "Restore in Svila") {
 		t.Fatalf("unexpected cold archive card HTML: %s", coldCardHTML)
 	}
 	if strings.Contains(coldCardHTML, "/api/library/queue") || strings.Contains(coldCardHTML, ">Queue<") || strings.Contains(coldCardHTML, ">Queue download<") {
@@ -1315,8 +1319,8 @@ func TestLibraryColdArchiveDisplayAndLocalJobPrecedence(t *testing.T) {
 	coldCard := extractLibraryItemCardHTML(t, body, "cold_only_lower")
 	if !strings.Contains(coldCard, "Cold archive") ||
 		!strings.Contains(coldCard, "chip-amber-muted") ||
-		!strings.Contains(coldCard, "Restore this recording in Svila before downloading") ||
-		!strings.Contains(coldCard, "Restore in Svila") {
+		!strings.Contains(coldCard, "Ask support@svila.ai to restore this recording") ||
+		!strings.Contains(coldCard, "Email support") {
 		t.Fatalf("expected cold archive badge and restore hint in card: %s", coldCard)
 	}
 	if strings.Contains(coldCard, "/api/library/queue") || strings.Contains(coldCard, ">Queue") {

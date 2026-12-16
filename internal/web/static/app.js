@@ -5,6 +5,29 @@
     });
   }
 
+  document.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-copy-request]");
+    if (!button) return;
+    const link = button.parentElement.querySelector('a[href^="mailto:"]');
+    const body = new URL(link.href).searchParams.get("body");
+    try {
+      await navigator.clipboard.writeText(body);
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = "Copy request"; }, 2000);
+    } catch {
+      // Clipboard access may be unavailable on self-hosted HTTP installations.
+      const field = document.createElement("textarea");
+      field.readOnly = true;
+      field.rows = 9;
+      field.value = body;
+      field.setAttribute("aria-label", "Select and copy this request for Svila support");
+      button.parentElement.after(field);
+      button.remove();
+      field.focus();
+      field.select();
+    }
+  });
+
   // Strip Android share_target query parameters from URL bar after server pre-fill.
   if (window.location.pathname === "/" && window.location.search) {
     const params = new URLSearchParams(window.location.search);

@@ -1103,7 +1103,7 @@ details.options-panel .options-body {
 }
 
 .library-archive-hint {
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   font-size: 0.8rem;
 }
 

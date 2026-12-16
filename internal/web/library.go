@@ -527,7 +527,7 @@ func buildLibraryItemViewModel(item svila.LibraryItem, relatedJobs []db.Job, tit
 		vm.StatusKind = "cold_archive"
 		vm.BadgeLabel = "Cold archive"
 		vm.BadgeClass = "chip-amber-muted"
-		vm.StatusDetail = "In Svila cold archive. Restore this recording in Svila before downloading."
+		vm.StatusDetail = "Ask support@svila.ai to restore this recording. Refresh the library after they confirm."
 		vm.CanQueue = false
 		return vm
 	}

@@ -1,6 +1,26 @@
 package views
 
-import "fmt"
+import (
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+func restoreEmail(vm LibraryItemViewModel) string {
+	body := strings.Join([]string{
+		"Hi Svila team,",
+		"",
+		"Could you please restore this archived recording?",
+		vm.Item.CanonicalURL,
+		"",
+		vm.DisplayTitle,
+		vm.SummaryLine,
+		"",
+		"Thank you!",
+	}, "\r\n")
+	// Mail clients expect spaces encoded as %20, not form-style plus signs.
+	return "mailto:support@svila.ai?subject=Restore%20archived%20recording&body=" + strings.ReplaceAll(url.QueryEscape(body), "+", "%20")
+}
 
 templ LibraryPage(data LibraryData) {
 	@AppShell(data.Meta) {
@@ -174,12 +194,15 @@ templ LibraryItemCard(vm LibraryItemViewModel, defaultUploadEnabled bool) {
 					}
 					if vm.Item.CanonicalURL != "" {
 						if vm.StatusKind == "cold_archive" {
-							<a
-								class="btn btn-secondary btn-compact"
-								href={ templ.SafeURL(vm.Item.CanonicalURL) }
-								target="_blank"
-								rel="noopener noreferrer"
-							>Restore in Svila</a>
+							<a class="btn btn-primary btn-compact" href={ restoreEmail(vm) }>
+								<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+									<rect x="2" y="4" width="20" height="16" rx="3"></rect>
+									<path d="m3 6 9 7 9-7"></path>
+								</svg>
+								Email support
+							</a>
+							<button type="button" class="btn btn-secondary btn-compact" data-copy-request aria-live="polite">Copy request</button>
+							<a class="btn btn-ghost btn-compact" href={ vm.Item.CanonicalURL } target="_blank" rel="noopener noreferrer">View in Svila</a>
 						} else {
 							<a
 								class="btn btn-ghost btn-compact"
