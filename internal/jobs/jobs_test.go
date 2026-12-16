@@ -730,7 +730,9 @@ func TestManagerNonBlockingYouTubeMonitorPlaylistRetryAndRetention(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.YouTubeTokensEnc = []byte("sealed-token")
+	if err := h.store.SaveYouTubeTokens(ctx, h.user.ID, []byte("sealed-token"), time.Now(), "test"); err != nil {
+		t.Fatal(err)
+	}
 	st.MP4RetentionMode = "after_upload"
 	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
 		t.Fatal(err)
@@ -968,9 +970,7 @@ func TestManagerYouTubeAuthExpiredDuringUploadAndRecoveryMonitor(t *testing.T) {
 	h := newJobsHarness(t)
 	ctx := context.Background()
 
-	st, _ := h.store.GetUserSettings(ctx, h.user.ID)
-	st.YouTubeTokensEnc = []byte("sealed")
-	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
+	if err := h.store.SaveYouTubeTokens(ctx, h.user.ID, []byte("sealed"), time.Now(), "test"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1187,9 +1187,7 @@ func TestManagerJobNotifierHooks(t *testing.T) {
 	h := newJobsHarness(t)
 	ctx := context.Background()
 
-	st, _ := h.store.GetUserSettings(ctx, h.user.ID)
-	st.YouTubeTokensEnc = []byte("sealed")
-	if err := h.store.UpdateUserSettings(ctx, st); err != nil {
+	if err := h.store.SaveYouTubeTokens(ctx, h.user.ID, []byte("sealed"), time.Now(), "test"); err != nil {
 		t.Fatal(err)
 	}
 

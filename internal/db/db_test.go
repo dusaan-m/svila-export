@@ -303,6 +303,77 @@ func TestYouTubeTokenLifecycleAndListAllUserSettings(t *testing.T) {
 	}
 }
 
+func TestScopedPreferencesAndGuardedYouTubeWrites(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	user, err := store.CreateUser(ctx, "owner", "hash", true)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	connectedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	oldTokens := []byte("old-connection")
+	if err := store.SaveYouTubeTokens(ctx, user.ID, oldTokens, connectedAt, "scope-old"); err != nil {
+		t.Fatalf("SaveYouTubeTokens: %v", err)
+	}
+	staleSettings, err := store.GetUserSettings(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings: %v", err)
+	}
+
+	if err := store.DisconnectYouTube(ctx, user.ID); err != nil {
+		t.Fatalf("DisconnectYouTube: %v", err)
+	}
+	staleSettings.DefaultPlaylistID = "PL_PREFERENCE"
+	if err := store.UpdateUserSettings(ctx, staleSettings); err != nil {
+		t.Fatalf("UpdateUserSettings: %v", err)
+	}
+	settings, err := store.GetUserSettings(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings after preferences update: %v", err)
+	}
+	if len(settings.YouTubeTokensEnc) != 0 || settings.YouTubeConnectedAt != nil || settings.YouTubeScopes != "" || settings.YouTubeAuthError != "" {
+		t.Fatalf("stale preferences restored disconnected YouTube state: %+v", settings)
+	}
+	if settings.DefaultPlaylistID != "PL_PREFERENCE" {
+		t.Fatalf("preference update was not saved: %q", settings.DefaultPlaylistID)
+	}
+
+	newTokens := []byte("new-connection")
+	if err := store.SaveYouTubeTokens(ctx, user.ID, newTokens, connectedAt.Add(time.Hour), "scope-new"); err != nil {
+		t.Fatalf("SaveYouTubeTokens reconnect: %v", err)
+	}
+	if updated, err := store.UpdateYouTubeTokensIfCurrent(ctx, user.ID, oldTokens, []byte("stale-refresh")); err != nil || updated {
+		t.Fatalf("stale refresh should not update a reconnected account, updated=%v err=%v", updated, err)
+	}
+	if updated, err := store.MarkYouTubeAuthErrorIfCurrent(ctx, user.ID, oldTokens, "stale invalid_grant"); err != nil || updated {
+		t.Fatalf("stale invalid_grant should not clear a reconnected account, updated=%v err=%v", updated, err)
+	}
+	settings, err = store.GetUserSettings(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings after stale writes: %v", err)
+	}
+	if !bytes.Equal(settings.YouTubeTokensEnc, newTokens) || settings.YouTubeAuthError != "" || settings.YouTubeConnectedAt == nil || !settings.YouTubeConnectedAt.Equal(connectedAt.Add(time.Hour)) {
+		t.Fatalf("stale OAuth write changed reconnected state: %+v", settings)
+	}
+
+	refreshedTokens := []byte("refreshed-connection")
+	if updated, err := store.UpdateYouTubeTokensIfCurrent(ctx, user.ID, newTokens, refreshedTokens); err != nil || !updated {
+		t.Fatalf("current refresh should update tokens, updated=%v err=%v", updated, err)
+	}
+	if updated, err := store.MarkYouTubeAuthErrorIfCurrent(ctx, user.ID, newTokens, "stale invalid_grant"); err != nil || updated {
+		t.Fatalf("invalid_grant from before refresh should be ignored, updated=%v err=%v", updated, err)
+	}
+	if updated, err := store.MarkYouTubeAuthErrorIfCurrent(ctx, user.ID, refreshedTokens, "current invalid_grant"); err != nil || !updated {
+		t.Fatalf("invalid_grant for current tokens should update state, updated=%v err=%v", updated, err)
+	}
+}
+
 func TestPushSubscriptionsAndExpiryWarnedLifecycle(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(ctx, ":memory:")

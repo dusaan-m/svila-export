@@ -307,18 +307,14 @@ func (s *Store) ListAllUserSettings(ctx context.Context) ([]UserSettings, error)
 	return out, nil
 }
 
+// UpdateUserSettings only writes user-editable fields. OAuth state has its own lifecycle.
 func (s *Store) UpdateUserSettings(ctx context.Context, st *UserSettings) error {
 	now := time.Now().UTC()
-	err := s.execExpectRow(ctx, "update user_settings", `
+	err := s.execExpectRow(ctx, "update user preferences", `
 		UPDATE user_settings SET
 			svila_email = ?,
 			svila_password_enc = ?,
-			youtube_tokens_enc = ?,
-			youtube_connected_at = ?,
-			youtube_scopes = ?,
-			youtube_auth_error = ?,
 			youtube_testing_mode_warn = ?,
-			youtube_expiry_warned_for = ?,
 			default_title_template = ?,
 			default_description = ?,
 			default_privacy = ?,
@@ -335,12 +331,7 @@ func (s *Store) UpdateUserSettings(ctx context.Context, st *UserSettings) error 
 	`,
 		st.SvilaEmail,
 		st.SvilaPasswordEnc,
-		st.YouTubeTokensEnc,
-		nullTime(st.YouTubeConnectedAt),
-		st.YouTubeScopes,
-		st.YouTubeAuthError,
 		boolToInt(st.YouTubeTestingModeWarn),
-		st.YouTubeExpiryWarnedFor,
 		st.DefaultTitleTemplate,
 		st.DefaultDescription,
 		st.DefaultPrivacy,
@@ -389,6 +380,25 @@ func (s *Store) UpdateYouTubeTokensOnly(ctx context.Context, userID string, toke
 	`, tokensEnc, FormatTime(now), userID)
 }
 
+func (s *Store) UpdateYouTubeTokensIfCurrent(ctx context.Context, userID string, expectedTokensEnc, tokensEnc []byte) (bool, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE user_settings
+		SET youtube_tokens_enc = ?,
+			youtube_auth_error = '',
+			updated_at = ?
+		WHERE user_id = ? AND youtube_tokens_enc = ?
+	`, tokensEnc, FormatTime(now), userID, expectedTokensEnc)
+	if err != nil {
+		return false, fmt.Errorf("update refreshed youtube tokens: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected update refreshed youtube tokens: %w", err)
+	}
+	return n > 0, nil
+}
+
 func (s *Store) MarkYouTubeAuthError(ctx context.Context, userID, authErr string, clearTokens bool) error {
 	now := time.Now().UTC()
 	if clearTokens {
@@ -408,6 +418,27 @@ func (s *Store) MarkYouTubeAuthError(ctx context.Context, userID, authErr string
 			updated_at = ?
 		WHERE user_id = ?
 	`, authErr, FormatTime(now), userID)
+}
+
+func (s *Store) MarkYouTubeAuthErrorIfCurrent(ctx context.Context, userID string, expectedTokensEnc []byte, authErr string) (bool, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE user_settings
+		SET youtube_auth_error = ?,
+			youtube_tokens_enc = NULL,
+			youtube_connected_at = NULL,
+			youtube_scopes = '',
+			updated_at = ?
+		WHERE user_id = ? AND youtube_tokens_enc = ?
+	`, authErr, FormatTime(now), userID, expectedTokensEnc)
+	if err != nil {
+		return false, fmt.Errorf("mark youtube auth error: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected mark youtube auth error: %w", err)
+	}
+	return n > 0, nil
 }
 
 func (s *Store) DisconnectYouTube(ctx context.Context, userID string) error {

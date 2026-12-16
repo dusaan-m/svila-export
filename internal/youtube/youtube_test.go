@@ -296,6 +296,46 @@ func TestOAuthConnectRefreshInvalidGrantAndEvaluateAuthStatus(t *testing.T) {
 	}
 }
 
+func TestStaleOAuthWritesDoNotUndoReconnect(t *testing.T) {
+	h := newYTHarness(t)
+	ctx := context.Background()
+
+	oldTokens := []byte("old-connection")
+	newTokens := []byte("new-connection")
+	connectedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if err := h.store.SaveYouTubeTokens(ctx, h.user.ID, oldTokens, connectedAt, ScopeForceSSL); err != nil {
+		t.Fatalf("SaveYouTubeTokens initial: %v", err)
+	}
+	if err := h.store.SaveYouTubeTokens(ctx, h.user.ID, newTokens, connectedAt.Add(time.Hour), ScopeForceSSL); err != nil {
+		t.Fatalf("SaveYouTubeTokens reconnect: %v", err)
+	}
+
+	var invalidCallbackCount atomic.Int32
+	svc := NewService(ServiceOptions{
+		Store:  h.store,
+		Sealer: h.sealer,
+		OnAuthInvalid: func(string, error) {
+			invalidCallbackCount.Add(1)
+		},
+	})
+	_, updated, err := svc.persistRefreshedToken(h.user.ID, oldTokens, &oauth2.Token{AccessToken: "stale"})
+	if err != nil || updated {
+		t.Fatalf("stale refresh should not be persisted, updated=%v err=%v", updated, err)
+	}
+	svc.handleInvalidGrant(h.user.ID, oldTokens, errors.New("invalid_grant"))
+
+	settings, err := h.store.GetUserSettings(ctx, h.user.ID)
+	if err != nil {
+		t.Fatalf("GetUserSettings: %v", err)
+	}
+	if !bytes.Equal(settings.YouTubeTokensEnc, newTokens) || settings.YouTubeAuthError != "" || settings.YouTubeConnectedAt == nil || !settings.YouTubeConnectedAt.Equal(connectedAt.Add(time.Hour)) {
+		t.Fatalf("stale OAuth writes changed reconnected state: %+v", settings)
+	}
+	if invalidCallbackCount.Load() != 0 {
+		t.Fatalf("stale invalid_grant triggered callback %d times", invalidCallbackCount.Load())
+	}
+}
+
 func TestResumableMultiChunkUploadPlaylistsAndMonitor(t *testing.T) {
 	h := newYTHarness(t)
 	ctx := context.Background()
@@ -306,11 +346,11 @@ func TestResumableMultiChunkUploadPlaylistsAndMonitor(t *testing.T) {
 	_ = h.store.UpdateUserSettings(ctx, st)
 
 	var (
-		mu              sync.Mutex
-		uploadedMeta    map[string]any
-		receivedChunks  [][]byte
-		totalUploaded   int64
-		playlistRequests int
+		mu                 sync.Mutex
+		uploadedMeta       map[string]any
+		receivedChunks     [][]byte
+		totalUploaded      int64
+		playlistRequests   int
 		playlistShouldFail atomic.Bool
 		playlistPageHits   atomic.Int32
 		videoCheckState    atomic.Value

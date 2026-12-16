@@ -174,7 +174,7 @@ func (s *Service) ConnectUser(ctx context.Context, userID, code string) error {
 
 	// Preserve any previously saved refresh token if Google omits refresh_token on reconnect.
 	if tok.RefreshToken == "" {
-		if existing, loadErr := s.loadToken(ctx, userID); loadErr == nil && existing.RefreshToken != "" {
+		if existing, _, loadErr := s.loadToken(ctx, userID); loadErr == nil && existing.RefreshToken != "" {
 			clone := *tok
 			clone.RefreshToken = existing.RefreshToken
 			tok = &clone
@@ -313,29 +313,29 @@ func (s *Service) oauthContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func (s *Service) loadToken(ctx context.Context, userID string) (*oauth2.Token, error) {
+func (s *Service) loadToken(ctx context.Context, userID string) (*oauth2.Token, []byte, error) {
 	if s.store == nil || s.sealer == nil {
-		return nil, errors.New("youtube service store or sealer unavailable")
+		return nil, nil, errors.New("youtube service store or sealer unavailable")
 	}
 	settings, err := s.store.GetUserSettings(ctx, userID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(settings.YouTubeTokensEnc) == 0 {
 		if strings.TrimSpace(settings.YouTubeAuthError) != "" {
-			return nil, jobs.ErrYouTubeAuthExpired
+			return nil, nil, jobs.ErrYouTubeAuthExpired
 		}
-		return nil, jobs.ErrYouTubeNotConnected
+		return nil, nil, jobs.ErrYouTubeNotConnected
 	}
 	raw, err := s.sealer.Decrypt(settings.YouTubeTokensEnc)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt youtube tokens: %w", err)
+		return nil, nil, fmt.Errorf("decrypt youtube tokens: %w", err)
 	}
 	var tok oauth2.Token
 	if err := json.Unmarshal(raw, &tok); err != nil {
-		return nil, fmt.Errorf("decode youtube tokens: %w", err)
+		return nil, nil, fmt.Errorf("decode youtube tokens: %w", err)
 	}
-	return &tok, nil
+	return &tok, settings.YouTubeTokensEnc, nil
 }
 
 func (s *Service) encryptToken(tok *oauth2.Token) ([]byte, error) {
@@ -354,7 +354,7 @@ func (s *Service) apiServiceForUser(ctx context.Context, userID string, forceRef
 	if !s.Configured() {
 		return nil, ErrNotConfigured
 	}
-	stored, err := s.loadToken(ctx, userID)
+	stored, storedEnc, err := s.loadToken(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -368,10 +368,11 @@ func (s *Service) apiServiceForUser(ctx context.Context, userID string, forceRef
 
 	oauthCtx := s.oauthContext(ctx)
 	ts := &persistingTokenSource{
-		service: s,
-		userID:  userID,
-		last:    stored,
-		base:    s.oauthConfig.TokenSource(oauthCtx, &startTok),
+		service:    s,
+		userID:     userID,
+		last:       stored,
+		currentEnc: storedEnc,
+		base:       s.oauthConfig.TokenSource(oauthCtx, &startTok),
 	}
 	oauthClient := oauth2.NewClient(oauthCtx, ts)
 
@@ -386,21 +387,27 @@ func (s *Service) apiServiceForUser(ctx context.Context, userID string, forceRef
 	return svc, nil
 }
 
-func (s *Service) persistRefreshedToken(userID string, tok *oauth2.Token) error {
+func (s *Service) persistRefreshedToken(userID string, expectedEnc []byte, tok *oauth2.Token) ([]byte, bool, error) {
 	enc, err := s.encryptToken(tok)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return s.store.UpdateYouTubeTokensOnly(ctx, userID, enc)
+	updated, err := s.store.UpdateYouTubeTokensIfCurrent(ctx, userID, expectedEnc, enc)
+	return enc, updated, err
 }
 
-func (s *Service) handleInvalidGrant(userID string, err error) {
+func (s *Service) handleInvalidGrant(userID string, expectedEnc []byte, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if markErr := s.store.MarkYouTubeAuthError(ctx, userID, InvalidGrantUserMessage, true); markErr != nil {
+	updated, markErr := s.store.MarkYouTubeAuthErrorIfCurrent(ctx, userID, expectedEnc, InvalidGrantUserMessage)
+	if markErr != nil {
 		s.logger.Warn("mark youtube invalid_grant failed", "user_id", userID, "err", markErr)
+		return
+	}
+	if !updated {
+		return
 	}
 	s.InvalidatePlaylists(userID)
 	if s.onAuthInvalid != nil {
@@ -412,9 +419,10 @@ type persistingTokenSource struct {
 	service *Service
 	userID  string
 
-	mu   sync.Mutex
-	last *oauth2.Token
-	base oauth2.TokenSource
+	mu         sync.Mutex
+	last       *oauth2.Token
+	currentEnc []byte
+	base       oauth2.TokenSource
 }
 
 func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
@@ -424,7 +432,7 @@ func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
 	tok, err := p.base.Token()
 	if err != nil {
 		if IsInvalidGrant(err) {
-			p.service.handleInvalidGrant(p.userID, err)
+			p.service.handleInvalidGrant(p.userID, p.currentEnc, err)
 			return nil, fmt.Errorf("%w: %v", jobs.ErrYouTubeAuthExpired, err)
 		}
 		return nil, err
@@ -441,8 +449,11 @@ func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
 		tok.RefreshToken != p.last.RefreshToken ||
 		!tok.Expiry.Equal(p.last.Expiry)
 	if changed {
-		if persistErr := p.service.persistRefreshedToken(p.userID, tok); persistErr != nil {
+		enc, updated, persistErr := p.service.persistRefreshedToken(p.userID, p.currentEnc, tok)
+		if persistErr != nil {
 			p.service.logger.Warn("persist refreshed youtube token failed", "user_id", p.userID, "err", persistErr)
+		} else if updated {
+			p.currentEnc = enc
 		}
 		clone := *tok
 		p.last = &clone
