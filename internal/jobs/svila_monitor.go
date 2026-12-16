@@ -97,7 +97,17 @@ func (m *Manager) monitorSvilaJob(ctx context.Context, initialJob db.Job) {
 
 func (m *Manager) pollSvilaOnce(ctx context.Context, jobID string, deadline time.Time) bool {
 	curJob, err := m.store.GetJob(ctx, jobID)
-	if err != nil || curJob.Status != db.JobStatusWaitingSvila {
+	if ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, db.ErrNotFound) {
+		return true
+	}
+	if err != nil {
+		m.logger.Warn("load waiting_svila job failed", "job_id", jobID, "err", err)
+		return false
+	}
+	if curJob.Status != db.JobStatusWaitingSvila {
 		return true
 	}
 
@@ -112,8 +122,7 @@ func (m *Manager) pollSvilaOnce(ctx context.Context, jobID string, deadline time
 
 	creds, err := m.decryptSvilaCredentials(settings)
 	if err != nil {
-		m.failWaitingSvila(jobID, err.Error())
-		return true
+		return m.failWaitingSvila(ctx, jobID, err.Error())
 	}
 
 	pollCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -145,10 +154,11 @@ func (m *Manager) pollSvilaOnce(ctx context.Context, jobID string, deadline time
 			"Svila recording ready — queued for download…",
 		)
 		if tErr != nil {
-			if !errors.Is(tErr, db.ErrInvalidJobState) && !errors.Is(tErr, db.ErrNotFound) && ctx.Err() == nil {
-				m.logger.Warn("transition waiting_svila job to queued failed", "job_id", jobID, "err", tErr)
+			if ctx.Err() != nil || monitorJobGoneOrChanged(tErr) {
+				return true
 			}
-			return true
+			m.logger.Warn("transition waiting_svila job to queued failed", "job_id", jobID, "err", tErr)
+			return false
 		}
 		m.emitTransition(updated, true, false)
 		m.notifyQueue()
@@ -162,8 +172,7 @@ func (m *Manager) pollSvilaOnce(ctx context.Context, jobID string, deadline time
 	if errors.Is(err, svila.ErrPlaylistNotReady) || errors.Is(err, svila.ErrRecordingActive) {
 		if m.now().After(deadline) {
 			timeoutMin := max(1, int(m.svilaWaitTimeout.Round(time.Minute).Minutes()))
-			m.failWaitingSvila(jobID, fmt.Sprintf("Svila did not finish processing this recording within %d minutes — tap Retry to check again.", timeoutMin))
-			return true
+			return m.failWaitingSvila(ctx, jobID, fmt.Sprintf("Svila did not finish processing this recording within %d minutes — tap Retry to check again.", timeoutMin))
 		}
 
 		checkedAt := m.now().In(m.location).Format("15:04")
@@ -173,8 +182,11 @@ func (m *Manager) pollSvilaOnce(ctx context.Context, jobID string, deadline time
 		}
 		if updated, uErr := m.store.UpdateWaitingSvilaMessage(ctx, jobID, msg); uErr == nil {
 			m.emitProgress(updated)
-		} else if errors.Is(uErr, db.ErrInvalidJobState) || errors.Is(uErr, db.ErrNotFound) {
-			return true
+		} else {
+			if ctx.Err() != nil || monitorJobGoneOrChanged(uErr) {
+				return true
+			}
+			m.logger.Warn("update waiting_svila message failed", "job_id", jobID, "err", uErr)
 		}
 		return false
 	}
@@ -184,29 +196,28 @@ func (m *Manager) pollSvilaOnce(ctx context.Context, jobID string, deadline time
 		errors.Is(err, svila.ErrAccessDenied) ||
 		errors.Is(err, svila.ErrAuthFailed) ||
 		errors.Is(err, svila.ErrMissingCredentials) {
-		m.failWaitingSvila(jobID, err.Error())
-		return true
+		return m.failWaitingSvila(ctx, jobID, err.Error())
 	}
 
 	// Transient error (network hiccup, temporary 5xx): keep retrying until deadline.
 	m.logger.Warn("svila readiness poll failed transiently", "job_id", jobID, "err", err)
 	if m.now().After(deadline) {
-		m.failWaitingSvila(jobID, fmt.Sprintf("Could not check Svila recording status before timeout: %v", err))
-		return true
+		return m.failWaitingSvila(ctx, jobID, fmt.Sprintf("Could not check Svila recording status before timeout: %v", err))
 	}
 	return false
 }
 
-func (m *Manager) failWaitingSvila(jobID, reason string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (m *Manager) failWaitingSvila(ctx context.Context, jobID, reason string) bool {
+	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	updated, err := m.store.FailWaitingSvilaJob(ctx, jobID, reason)
+	updated, err := m.store.FailWaitingSvilaJob(saveCtx, jobID, reason)
 	if err != nil {
-		if !errors.Is(err, db.ErrInvalidJobState) && !errors.Is(err, db.ErrNotFound) {
-			m.logger.Error("fail waiting_svila job failed", "job_id", jobID, "err", err)
+		if ctx.Err() != nil || monitorJobGoneOrChanged(err) {
+			return true
 		}
-		return
+		m.logger.Error("fail waiting_svila job failed", "job_id", jobID, "err", err)
+		return false
 	}
 	m.emitTransition(updated, true, true)
 	if m.notifier != nil {
@@ -215,4 +226,5 @@ func (m *Manager) failWaitingSvila(jobID, reason string) {
 			m.notifier.NotifyJobFailed(nctx, jobCopy)
 		})
 	}
+	return true
 }

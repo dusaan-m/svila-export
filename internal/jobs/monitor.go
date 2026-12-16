@@ -95,7 +95,17 @@ func (m *Manager) monitorYouTubeJob(ctx context.Context, initialJob db.Job) {
 
 func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline time.Time, notFoundCount *int) bool {
 	curJob, err := m.store.GetJob(ctx, jobID)
-	if err != nil || curJob.Status != db.JobStatusYouTubeProcessing {
+	if ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, db.ErrNotFound) {
+		return true
+	}
+	if err != nil {
+		m.logger.Warn("load youtube_processing job failed", "job_id", jobID, "err", err)
+		return false
+	}
+	if curJob.Status != db.JobStatusYouTubeProcessing {
 		return true
 	}
 
@@ -109,9 +119,14 @@ func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline ti
 		if errors.Is(err, ErrYouTubeAuthExpired) {
 			msg := "Uploaded to YouTube, but authorization expired before processing finished — reconnect YouTube in Settings."
 			updated, updErr := m.updateYouTubeProcessingDetached(curJob.ID, db.JobStatusCompleted, msg, curJob.YTProcessingJSON, true)
-			if updErr == nil {
-				m.emitTransition(updated, true, true)
+			if updErr != nil {
+				if ctx.Err() != nil || monitorJobGoneOrChanged(updErr) {
+					return true
+				}
+				m.logger.Warn("save youtube authorization-expired result failed", "job_id", curJob.ID, "err", updErr)
+				return false
 			}
+			m.emitTransition(updated, true, true)
 			return true
 		}
 
@@ -120,12 +135,17 @@ func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline ti
 			if *notFoundCount >= maxConsecutiveNotFoundPolls {
 				msg := "Video was not found on YouTube (it may have been deleted)."
 				updated, updErr := m.updateYouTubeProcessingDetached(curJob.ID, db.JobStatusFailed, msg, curJob.YTProcessingJSON, false)
-				if updErr == nil {
-					m.emitTransition(updated, true, true)
-					m.dispatchNotification(func(ctx context.Context) {
-						m.notifier.NotifyJobFailed(ctx, *updated)
-					})
+				if updErr != nil {
+					if ctx.Err() != nil || monitorJobGoneOrChanged(updErr) {
+						return true
+					}
+					m.logger.Warn("save youtube not-found result failed", "job_id", curJob.ID, "err", updErr)
+					return false
 				}
+				m.emitTransition(updated, true, true)
+				m.dispatchNotification(func(ctx context.Context) {
+					m.notifier.NotifyJobFailed(ctx, *updated)
+				})
 				return true
 			}
 		} else {
@@ -133,8 +153,7 @@ func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline ti
 		}
 
 		if !m.now().Before(deadline) {
-			m.completeMonitorOnTimeout(curJob, prev, prev)
-			return true
+			return m.completeMonitorOnTimeout(ctx, curJob, prev, prev)
 		}
 		return false
 	}
@@ -176,13 +195,14 @@ func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline ti
 		}
 		msg := fmt.Sprintf("YouTube processing failed: %s.", reason)
 		updated, updErr := m.updateYouTubeProcessingDetached(curJob.ID, db.JobStatusFailed, msg, MarshalYouTubeProcessing(*proc), false)
-		if updErr == nil {
-			m.emitTransition(updated, true, true)
-			m.notifyYouTubeProgress(*updated, prev, *proc)
-			m.dispatchNotification(func(ctx context.Context) {
-				m.notifier.NotifyJobFailed(ctx, *updated)
-			})
+		if updErr != nil {
+			return m.retryAfterYouTubeUpdateFailure(ctx, curJob.ID, updErr)
 		}
+		m.emitTransition(updated, true, true)
+		m.notifyYouTubeProgress(*updated, prev, *proc)
+		m.dispatchNotification(func(ctx context.Context) {
+			m.notifier.NotifyJobFailed(ctx, *updated)
+		})
 		return true
 	}
 
@@ -190,16 +210,16 @@ func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline ti
 	if isComplete {
 		msg := youtubeCompletedMessage(*proc)
 		updated, updErr := m.updateYouTubeProcessingDetached(curJob.ID, db.JobStatusCompleted, msg, MarshalYouTubeProcessing(*proc), true)
-		if updErr == nil {
-			m.emitTransition(updated, true, true)
-			m.notifyYouTubeProgress(*updated, prev, *proc)
+		if updErr != nil {
+			return m.retryAfterYouTubeUpdateFailure(ctx, curJob.ID, updErr)
 		}
+		m.emitTransition(updated, true, true)
+		m.notifyYouTubeProgress(*updated, prev, *proc)
 		return true
 	}
 
 	if !m.now().Before(deadline) {
-		m.completeMonitorOnTimeout(curJob, prev, proc)
-		return true
+		return m.completeMonitorOnTimeout(ctx, curJob, prev, proc)
 	}
 
 	msg := "YouTube is processing video…"
@@ -208,11 +228,23 @@ func (m *Manager) pollYouTubeOnce(ctx context.Context, jobID string, deadline ti
 	}
 	updated, updErr := m.updateYouTubeProcessingDetached(curJob.ID, db.JobStatusYouTubeProcessing, msg, MarshalYouTubeProcessing(*proc), false)
 	if updErr != nil {
-		return true
+		return m.retryAfterYouTubeUpdateFailure(ctx, curJob.ID, updErr)
 	}
 	m.emitProgress(updated)
 	m.notifyYouTubeProgress(*updated, prev, *proc)
 	return false
+}
+
+func (m *Manager) retryAfterYouTubeUpdateFailure(ctx context.Context, jobID string, err error) bool {
+	if ctx.Err() != nil || monitorJobGoneOrChanged(err) {
+		return true
+	}
+	m.logger.Warn("save youtube processing state failed", "job_id", jobID, "err", err)
+	return false
+}
+
+func monitorJobGoneOrChanged(err error) bool {
+	return errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidJobState)
 }
 
 func (m *Manager) updateYouTubeProcessingDetached(jobID, status, msg, ytProcJSON string, markCompleted bool) (*db.Job, error) {
@@ -221,7 +253,7 @@ func (m *Manager) updateYouTubeProcessingDetached(jobID, status, msg, ytProcJSON
 	return m.store.UpdateJobYouTubeProcessing(saveCtx, jobID, status, msg, ytProcJSON, markCompleted)
 }
 
-func (m *Manager) completeMonitorOnTimeout(curJob *db.Job, prev, latest *YouTubeProcessing) {
+func (m *Manager) completeMonitorOnTimeout(ctx context.Context, curJob *db.Job, prev, latest *YouTubeProcessing) bool {
 	now := m.now()
 	var proc YouTubeProcessing
 	if latest != nil {
@@ -235,10 +267,12 @@ func (m *Manager) completeMonitorOnTimeout(curJob *db.Job, prev, latest *YouTube
 		msg = "Playable on YouTube in SD (HD processing check timed out after 6h)."
 	}
 	updated, updErr := m.updateYouTubeProcessingDetached(curJob.ID, db.JobStatusCompleted, msg, MarshalYouTubeProcessing(proc), true)
-	if updErr == nil {
-		m.emitTransition(updated, true, true)
-		m.notifyYouTubeProgress(*updated, prev, proc)
+	if updErr != nil {
+		return m.retryAfterYouTubeUpdateFailure(ctx, curJob.ID, updErr)
 	}
+	m.emitTransition(updated, true, true)
+	m.notifyYouTubeProgress(*updated, prev, proc)
+	return true
 }
 
 func isYouTubeProcessingFailed(proc YouTubeProcessing) bool {
