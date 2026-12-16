@@ -202,15 +202,8 @@ templ LibraryItemCard(vm LibraryItemViewModel, defaultUploadEnabled bool) {
 								Email support
 							</a>
 							<button type="button" class="btn btn-secondary btn-compact" data-copy-request aria-live="polite">Copy request</button>
-							<a class="btn btn-ghost btn-compact" href={ vm.Item.CanonicalURL } target="_blank" rel="noopener noreferrer">View in Svila</a>
-						} else {
-							<a
-								class="btn btn-ghost btn-compact"
-								href={ templ.SafeURL(vm.Item.CanonicalURL) }
-								target="_blank"
-								rel="noopener noreferrer"
-							>Svila</a>
 						}
+						<a class="btn btn-ghost btn-compact" href={ vm.Item.CanonicalURL } target="_blank" rel="noopener noreferrer">View in Svila</a>
 					}
 				</div>
 			</div>

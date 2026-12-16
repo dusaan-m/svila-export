@@ -299,6 +299,9 @@ func TestLibraryBrowserBadgesCachingAndQueue(t *testing.T) {
 			t.Fatalf("GET /library missing %q", want)
 		}
 	}
+	if card := extractLibraryItemCardHTML(t, body, "vid_fresh_06"); !strings.Contains(card, ">View in Svila</a>") {
+		t.Fatalf("available match missing View in Svila link: %s", card)
+	}
 	coldCardHTML := extractLibraryItemCardHTML(t, body, "vid_cold_07")
 	if !strings.Contains(coldCardHTML, "Cold archive") ||
 		!strings.Contains(coldCardHTML, "chip-amber-muted") ||
