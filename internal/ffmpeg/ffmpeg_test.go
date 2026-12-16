@@ -209,10 +209,9 @@ func TestRunnerRemuxRealFFmpeg(t *testing.T) {
 
 	runner := NewRunner(ffmpegBin)
 	res, err := runner.Remux(context.Background(), RemuxOptions{
-		PlaylistPath:       playlistPath,
-		OutputPath:         outputPath,
-		DurationSeconds:    2.0,
-		CleanupSegmentsDir: segDir,
+		PlaylistPath:    playlistPath,
+		OutputPath:      outputPath,
+		DurationSeconds: 2.0,
 		OnProgress: func(p Progress) {
 			mu.Lock()
 			events = append(events, p)
@@ -222,12 +221,12 @@ func TestRunnerRemuxRealFFmpeg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Remux failed: %v", err)
 	}
-	if !res.SegmentsDeleted || res.OutputBytes <= 0 {
+	if res.OutputBytes <= 0 {
 		t.Fatalf("unexpected RemuxResult: %+v", res)
 	}
 	assertValidMP4File(t, outputPath)
-	if _, err := os.Stat(segDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected segments dir %q deleted after MP4 verification, got %v", segDir, err)
+	if _, err := os.Stat(segDir); err != nil {
+		t.Fatalf("segments dir %q must be preserved for the worker to clean up: %v", segDir, err)
 	}
 
 	mu.Lock()
@@ -279,9 +278,8 @@ func TestRunnerErrorsAndCancellation(t *testing.T) {
 
 		runner := NewRunner(ffmpegBin)
 		_, err := runner.Remux(context.Background(), RemuxOptions{
-			PlaylistPath:       playlistPath,
-			OutputPath:         outputPath,
-			CleanupSegmentsDir: segDir,
+			PlaylistPath: playlistPath,
+			OutputPath:   outputPath,
 		})
 		if err == nil {
 			t.Fatalf("expected error on corrupt input")
@@ -379,19 +377,18 @@ func TestEndToEndMediaPipelineWithSkipMissing(t *testing.T) {
 	outputPath := filepath.Join(jobDir, "match.mp4")
 	segDir := filepath.Join(jobDir, "segments")
 	remuxRes, err := NewRunner(ffmpegBin).Remux(context.Background(), RemuxOptions{
-		PlaylistPath:       skipRes.LocalPlaylistPath,
-		OutputPath:         outputPath,
-		DurationSeconds:    skipRes.RemainingDurationSeconds,
-		CleanupSegmentsDir: segDir,
+		PlaylistPath:    skipRes.LocalPlaylistPath,
+		OutputPath:      outputPath,
+		DurationSeconds: skipRes.RemainingDurationSeconds,
 	})
 	if err != nil {
 		t.Fatalf("Remux after skip-missing failed: %v", err)
 	}
-	if !remuxRes.SegmentsDeleted || remuxRes.OutputBytes <= 0 {
+	if remuxRes.OutputBytes <= 0 {
 		t.Fatalf("unexpected RemuxResult: %+v", remuxRes)
 	}
 	assertValidMP4File(t, outputPath)
-	if _, statErr := os.Stat(segDir); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected segments dir cleaned up, got %v", statErr)
+	if _, statErr := os.Stat(segDir); statErr != nil {
+		t.Fatalf("expected segments dir preserved for worker cleanup, got %v", statErr)
 	}
 }

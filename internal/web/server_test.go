@@ -530,8 +530,7 @@ func TestJobDuplicatesEditsAndActions(t *testing.T) {
 		}}
 		mc.Remuxer = &testRemuxerStub{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
 			_ = os.WriteFile(opts.OutputPath, []byte("0123456789abcdefMP4DATA"), 0o640)
-			_ = os.RemoveAll(opts.CleanupSegmentsDir)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 23, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 23}, nil
 		}}
 		},
 	})

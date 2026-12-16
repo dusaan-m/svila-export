@@ -113,6 +113,149 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, des
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
+func TestAssemblyCleanupRequiresCommittedMP4AndRecovers(t *testing.T) {
+	ctx := context.Background()
+	h := newJobsHarness(t)
+	settings, err := h.store.GetUserSettings(ctx, h.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newAssemblyJob := func(t *testing.T, videoID string) (*db.Job, string, string) {
+		t.Helper()
+		job, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+			UserID:       h.user.ID,
+			SourceURL:    "https://app.svila.ai/videos/" + videoID,
+			SvilaVideoID: videoID,
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.UpdateJobStage(ctx, job.ID, db.JobStatusAssembling, "assembling", "{}", false); err != nil {
+			t.Fatal(err)
+		}
+		jobDir, err := SafeJobDir(h.jobsDir, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		segmentsDir := filepath.Join(jobDir, "segments")
+		if err := os.MkdirAll(segmentsDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		segmentPath := filepath.Join(segmentsDir, "000000.ts")
+		for path, content := range map[string]string{
+			segmentPath:                         "segment",
+			filepath.Join(jobDir, "local.m3u8"): "#EXTM3U\n#EXTINF:1,\nsegments/000000.ts\n#EXT-X-ENDLIST\n",
+		} {
+			if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return job, jobDir, segmentPath
+	}
+	newManager := func(remuxer MediaRemuxer) *Manager {
+		return NewManager(ManagerConfig{
+			Store:   h.store,
+			Sealer:  h.sealer,
+			DataDir: h.dataDir,
+			JobsDir: h.jobsDir,
+			FreeSpace: func(string) (uint64, error) {
+				return 50 << 30, nil
+			},
+			Remuxer: remuxer,
+		})
+	}
+
+	t.Run("cleanup_after_commit", func(t *testing.T) {
+		job, jobDir, segmentPath := newAssemblyJob(t, "assemblycommit")
+		mgr := newManager(&fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			duringRemux, err := h.store.GetJob(ctx, job.ID)
+			if err != nil {
+				return nil, err
+			}
+			if duringRemux.MP4State == db.ArtifactStateAvailable {
+				return nil, errors.New("MP4 marked available before remux")
+			}
+			if _, err := os.Stat(segmentPath); err != nil {
+				return nil, fmt.Errorf("source segment removed before MP4 commit: %w", err)
+			}
+			if err := os.WriteFile(opts.OutputPath, []byte("verified-mp4"), 0o640); err != nil {
+				return nil, err
+			}
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 12}, nil
+		}})
+		progress := ParseProgressJSON(job.ProgressJSON)
+		completed, output, ok := mgr.runAssemblyStage(ctx, job, settings, jobDir, &progress)
+		if !ok || output != filepath.Join(jobDir, "match.mp4") || completed.MP4State != db.ArtifactStateAvailable {
+			t.Fatalf("unexpected assembly result: completed=%+v output=%q ok=%v", completed, output, ok)
+		}
+		finalJob, err := h.store.GetJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalJob.SegmentsState != db.ArtifactStateDeleted {
+			t.Fatalf("segments state = %q, want deleted", finalJob.SegmentsState)
+		}
+		if _, err := os.Stat(filepath.Dir(segmentPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("segments directory should be removed after commit, got %v", err)
+		}
+	})
+
+	t.Run("failed_commit_preserves_segments", func(t *testing.T) {
+		job, jobDir, segmentPath := newAssemblyJob(t, "assemblyfail")
+		jobCtx, cancel := context.WithCancel(ctx)
+		mgr := newManager(&fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
+			if err := os.WriteFile(opts.OutputPath, []byte("uncommitted-mp4"), 0o640); err != nil {
+				return nil, err
+			}
+			cancel()
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 15}, nil
+		}})
+		progress := ParseProgressJSON(job.ProgressJSON)
+		if _, _, ok := mgr.runAssemblyStage(jobCtx, job, settings, jobDir, &progress); ok {
+			t.Fatal("expected cancelled SQLite commit to fail")
+		}
+		if _, err := os.Stat(segmentPath); err != nil {
+			t.Fatalf("source segment must survive failed commit: %v", err)
+		}
+		after, err := h.store.GetJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.MP4State == db.ArtifactStateAvailable {
+			t.Fatal("MP4 unexpectedly marked available")
+		}
+	})
+
+	t.Run("startup_recovery_retries_cleanup", func(t *testing.T) {
+		job, jobDir, segmentPath := newAssemblyJob(t, "assemblyrecover")
+		if err := os.WriteFile(filepath.Join(jobDir, "match.mp4"), []byte("committed-mp4"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.UpdateJobAssemblyComplete(ctx, job.ID, 13, "{}"); err != nil {
+			t.Fatal(err)
+		}
+		mgr := newManager(nil)
+		if _, err := mgr.RecoverOnStartup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		requeued, err := h.store.GetJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.processJob(ctx, requeued)
+		recovered, err := h.store.GetJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recovered.Status != db.JobStatusCompleted || recovered.SegmentsState != db.ArtifactStateDeleted {
+			t.Fatalf("recovered job state = %s/%s, want completed/deleted", recovered.Status, recovered.SegmentsState)
+		}
+		if _, err := os.Stat(filepath.Dir(segmentPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("startup recovery should clean committed-job segments, got %v", err)
+		}
+	})
+}
+
 func generateTestTS(t *testing.T, count int) [][]byte {
 	t.Helper()
 	bin, err := exec.LookPath("ffmpeg")
@@ -206,8 +349,7 @@ func TestManagerStrictSingleTransferFIFOOrder(t *testing.T) {
 			if err := os.WriteFile(opts.OutputPath, []byte("mp4-bytes"), 0o640); err != nil {
 				return nil, err
 			}
-			_ = os.RemoveAll(opts.CleanupSegmentsDir)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 9, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 9}, nil
 		}},
 	})
 
@@ -458,7 +600,7 @@ func TestManagerCancelActiveVsGracefulStopAndConcurrentEdit(t *testing.T) {
 		}},
 		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
 			_ = os.WriteFile(opts.OutputPath, []byte("ok"), 0o640)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 2, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 2}, nil
 		}},
 	})
 	mgr.Start(ctx)
@@ -544,7 +686,7 @@ func TestManagerCancelActiveVsGracefulStopAndConcurrentEdit(t *testing.T) {
 		}},
 		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
 			_ = os.WriteFile(opts.OutputPath, []byte("mp4"), 0o640)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 3, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 3}, nil
 		}},
 	})
 	summary, err := mgr2.RecoverOnStartup(ctx)
@@ -793,8 +935,7 @@ func TestManagerNonBlockingYouTubeMonitorPlaylistRetryAndRetention(t *testing.T)
 		}},
 		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
 			_ = os.WriteFile(opts.OutputPath, []byte("mp4-bytes-12345"), 0o640)
-			_ = os.RemoveAll(opts.CleanupSegmentsDir)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 15, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 15}, nil
 		}},
 		Uploader: &fakeUploader{fn: func(ctx context.Context, job db.Job, settings db.UserSettings, mp4Path string, onProgress func(UploadMetrics)) (*UploadResult, error) {
 			onProgress(UploadMetrics{Percent: 50, UploadedBytes: 7, TotalBytes: 15, Detail: "Uploading 50%"})
@@ -1002,7 +1143,7 @@ func TestManagerYouTubeAuthExpiredDuringUploadAndRecoveryMonitor(t *testing.T) {
 		}},
 		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
 			_ = os.WriteFile(opts.OutputPath, []byte("mp4-data"), 0o640)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 8, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 8}, nil
 		}},
 		Uploader: &fakeUploader{fn: func(ctx context.Context, job db.Job, settings db.UserSettings, mp4Path string, onProgress func(UploadMetrics)) (*UploadResult, error) {
 			return nil, fmt.Errorf("refresh failed: %w", ErrYouTubeAuthExpired)
@@ -1232,7 +1373,7 @@ func TestManagerJobNotifierHooks(t *testing.T) {
 		}},
 		Remuxer: &fakeRemuxer{fn: func(ctx context.Context, opts ffmpeg.RemuxOptions) (*ffmpeg.RemuxResult, error) {
 			_ = os.WriteFile(opts.OutputPath, []byte("mp4-data"), 0o640)
-			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 8, SegmentsDeleted: true}, nil
+			return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: 8}, nil
 		}},
 		Uploader: &fakeUploader{fn: func(ctx context.Context, job db.Job, settings db.UserSettings, mp4Path string, onProgress func(UploadMetrics)) (*UploadResult, error) {
 			return &UploadResult{VideoID: "yt_" + job.SvilaVideoID, VideoURL: "https://www.youtube.com/watch?v=yt_" + job.SvilaVideoID}, nil

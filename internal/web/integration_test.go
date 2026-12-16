@@ -793,8 +793,7 @@ func TestEndToEndBehindSimulatedCloudflareTunnel(t *testing.T) {
 				if err := os.WriteFile(opts.OutputPath, mp4Sample, 0o640); err != nil {
 					return nil, err
 				}
-				_ = os.RemoveAll(opts.CleanupSegmentsDir)
-				return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: int64(len(mp4Sample)), SegmentsDeleted: true}, nil
+				return &ffmpeg.RemuxResult{OutputPath: opts.OutputPath, OutputBytes: int64(len(mp4Sample))}, nil
 			}}
 			mgrCfg.Uploader = ytSvc
 			mgrCfg.PlaylistAdder = ytSvc

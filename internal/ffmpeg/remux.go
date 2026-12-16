@@ -33,18 +33,16 @@ func NewRunner(ffmpegPath string) *Runner {
 }
 
 type RemuxOptions struct {
-	PlaylistPath       string
-	OutputPath         string
-	DurationSeconds    float64
-	CleanupSegmentsDir string
-	OnProgress         func(Progress)
+	PlaylistPath    string
+	OutputPath      string
+	DurationSeconds float64
+	OnProgress      func(Progress)
 }
 
 type RemuxResult struct {
-	OutputPath      string
-	OutputBytes     int64
-	ElapsedSeconds  float64
-	SegmentsDeleted bool
+	OutputPath     string
+	OutputBytes    int64
+	ElapsedSeconds float64
 }
 
 func (r *Runner) Remux(ctx context.Context, opts RemuxOptions) (*RemuxResult, error) {
@@ -162,14 +160,6 @@ func (r *Runner) Remux(ctx context.Context, opts RemuxOptions) (*RemuxResult, er
 		return nil, errors.New("ffmpeg produced an empty or invalid MP4 output")
 	}
 
-	segmentsDeleted := false
-	if strings.TrimSpace(opts.CleanupSegmentsDir) != "" {
-		if err := os.RemoveAll(opts.CleanupSegmentsDir); err != nil {
-			return nil, fmt.Errorf("cleanup HLS segments after MP4 verification: %w", err)
-		}
-		segmentsDeleted = true
-	}
-
 	elapsed := nowFn().Sub(startedAt).Seconds()
 	if elapsed < 0.001 {
 		elapsed = 0.001
@@ -193,10 +183,9 @@ func (r *Runner) Remux(ctx context.Context, opts RemuxOptions) (*RemuxResult, er
 	}
 
 	return &RemuxResult{
-		OutputPath:      opts.OutputPath,
-		OutputBytes:     info.Size(),
-		ElapsedSeconds:  elapsed,
-		SegmentsDeleted: segmentsDeleted,
+		OutputPath:     opts.OutputPath,
+		OutputBytes:    info.Size(),
+		ElapsedSeconds: elapsed,
 	}, nil
 }
 

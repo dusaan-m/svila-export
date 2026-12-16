@@ -146,6 +146,7 @@ func (m *Manager) processJob(workerCtx context.Context, job *db.Job) {
 	// 1. Skip download + assembly if a verified MP4 is already on disk.
 	if job.MP4State == db.ArtifactStateAvailable {
 		if mp4Path, _, ok := VerifyMP4(jobDir); ok {
+			m.cleanupJobSegments(jobCtx, job, jobDir)
 			m.finishOrUpload(jobCtx, job, settings, mp4Path, progress)
 			return
 		}
@@ -417,7 +418,6 @@ func (m *Manager) runAssemblyStage(
 
 	localPlaylist := filepath.Join(jobDir, "local.m3u8")
 	outputPath := filepath.Join(jobDir, "match.mp4")
-	segmentsDir := filepath.Join(jobDir, "segments")
 
 	var durationSec float64
 	if job.DurationSeconds != nil && *job.DurationSeconds > 0 {
@@ -433,10 +433,9 @@ func (m *Manager) runAssemblyStage(
 	}()
 	var throttler progressThrottler
 	res, err := m.remuxer.Remux(assemblyCtx, ffmpeg.RemuxOptions{
-		PlaylistPath:       localPlaylist,
-		OutputPath:         outputPath,
-		DurationSeconds:    durationSec,
-		CleanupSegmentsDir: segmentsDir,
+		PlaylistPath:    localPlaylist,
+		OutputPath:      outputPath,
+		DurationSeconds: durationSec,
 		OnProgress: func(fp ffmpeg.Progress) {
 			if jobCtx.Err() != nil {
 				return
@@ -487,6 +486,7 @@ func (m *Manager) runAssemblyStage(
 		m.failJob(job, err.Error(), *progress)
 		return nil, "", false
 	}
+	m.cleanupJobSegments(jobCtx, job, jobDir)
 	return completedAsm, res.OutputPath, true
 }
 
@@ -531,6 +531,17 @@ func diskMonitorError(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+func (m *Manager) cleanupJobSegments(ctx context.Context, job *db.Job, jobDir string) {
+	segmentsDir := filepath.Join(jobDir, "segments")
+	if err := hls.CleanupSegments(segmentsDir); err != nil {
+		m.logger.Warn("cleanup HLS segments failed", "job_id", job.ID, "err", err)
+		return
+	}
+	if err := m.store.MarkJobSegmentsDeleted(ctx, job.ID); err != nil {
+		m.logger.Warn("mark HLS segments deleted failed", "job_id", job.ID, "err", err)
+	}
 }
 
 func (m *Manager) finishOrUpload(

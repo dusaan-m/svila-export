@@ -594,14 +594,22 @@ func (s *Store) UpdateJobAssemblyComplete(ctx context.Context, id string, output
 	nowStr := FormatTime(time.Now().UTC())
 	return s.execExpectJob(ctx, id, fmt.Sprintf("update job assembly complete %q", id), `
 		UPDATE jobs
-		SET segments_state = ?,
-			mp4_state = ?,
+		SET mp4_state = ?,
 			mp4_deleted_at = NULL,
 			output_bytes = ?,
 			progress_json = ?,
 			updated_at = ?
 		WHERE id = ?
-	`, ArtifactStateDeleted, ArtifactStateAvailable, outputBytes, defaultProgressJSON(progressJSON), nowStr, id)
+	`, ArtifactStateAvailable, outputBytes, defaultProgressJSON(progressJSON), nowStr, id)
+}
+
+func (s *Store) MarkJobSegmentsDeleted(ctx context.Context, id string) error {
+	nowStr := FormatTime(time.Now().UTC())
+	return s.execExpectRow(ctx, fmt.Sprintf("mark job segments deleted %q", id), `
+		UPDATE jobs
+		SET segments_state = ?, updated_at = ?
+		WHERE id = ?
+	`, ArtifactStateDeleted, nowStr, id)
 }
 
 // UpdateJobMetadata applies pre-upload title, description, privacy, and playlist edits.
