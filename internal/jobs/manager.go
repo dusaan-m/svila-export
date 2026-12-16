@@ -43,6 +43,7 @@ type ManagerConfig struct {
 	Resolver              VideoResolver
 	Downloader            HLSDownloader
 	Remuxer               MediaRemuxer
+	MP4Verifier           func(context.Context, string, float64) error
 	Uploader              YouTubeUploader
 	PlaylistAdder         YouTubePlaylistAdder
 	StatusChecker         YouTubeStatusChecker
@@ -69,6 +70,7 @@ type Manager struct {
 	resolver              VideoResolver
 	downloader            HLSDownloader
 	remuxer               MediaRemuxer
+	mp4Verifier           func(context.Context, string, float64) error
 	uploader              YouTubeUploader
 	playlistAdder         YouTubePlaylistAdder
 	statusChecker         YouTubeStatusChecker
@@ -177,6 +179,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		resolver:              resolver,
 		downloader:            downloader,
 		remuxer:               remuxer,
+		mp4Verifier:           cfg.MP4Verifier,
 		uploader:              cfg.Uploader,
 		playlistAdder:         cfg.PlaylistAdder,
 		statusChecker:         cfg.StatusChecker,
@@ -212,6 +215,20 @@ func (m *Manager) emit(ev Event) {
 	if fn != nil {
 		fn(ev)
 	}
+}
+
+func (m *Manager) verifyMP4(ctx context.Context, jobDir string, expectedDurationSeconds *float64) (string, int64, bool) {
+	expectedDuration := 0.0
+	if expectedDurationSeconds != nil {
+		expectedDuration = *expectedDurationSeconds
+	}
+	verifier := m.mp4Verifier
+	if verifier == nil {
+		verifier = ffmpeg.VerifyMP4File
+	}
+	return verifyMP4With(jobDir, expectedDuration, func(path string, duration float64) error {
+		return verifier(ctx, path, duration)
+	})
 }
 
 func (m *Manager) emitCardUpdate(job *db.Job) {
@@ -270,12 +287,12 @@ func (m *Manager) notifyQueue() {
 func (m *Manager) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) {
 	res, err := m.store.RecoverInProgressJobs(
 		ctx,
-		func(jobID string) (int64, bool) {
-			jobDir, dirErr := SafeJobDir(m.jobsDir, jobID)
+		func(job db.Job) (int64, bool) {
+			jobDir, dirErr := SafeJobDir(m.jobsDir, job.ID)
 			if dirErr != nil {
 				return 0, false
 			}
-			_, size, ok := VerifyMP4(jobDir)
+			_, size, ok := m.verifyMP4(ctx, jobDir, job.DurationSeconds)
 			return size, ok
 		},
 		func(jobID string) {
@@ -623,7 +640,7 @@ func (m *Manager) Retry(ctx context.Context, userID, jobID string) (*db.Job, err
 		jobDir, dirErr := SafeJobDir(m.jobsDir, jobID)
 		if dirErr != nil {
 			clearMP4 = true
-		} else if _, _, ok := VerifyMP4(jobDir); !ok {
+		} else if _, _, ok := m.verifyMP4(ctx, jobDir, job.DurationSeconds); !ok {
 			clearMP4 = true
 		}
 	}
@@ -715,7 +732,7 @@ func (m *Manager) QueueUpload(ctx context.Context, userID, jobID string) (*db.Jo
 	if err != nil {
 		return nil, err
 	}
-	if _, _, ok := VerifyMP4(jobDir); !ok {
+	if _, _, ok := m.verifyMP4(ctx, jobDir, job.DurationSeconds); !ok {
 		_, _ = m.store.MarkJobMP4Deleted(ctx, userID, jobID, m.now())
 		return nil, ErrMP4NotAvailable
 	}
@@ -827,7 +844,8 @@ func (m *Manager) MP4FilePath(ctx context.Context, userID, jobID string) (*db.Jo
 	if err != nil {
 		return nil, "", ErrMP4NotAvailable
 	}
-	mp4Path, _, ok := VerifyMP4(jobDir)
+	// Assembly and upload validate the media. Avoid spawning ffprobe on every range request.
+	mp4Path, _, ok := statMP4(jobDir)
 	if !ok {
 		return nil, "", ErrMP4NotAvailable
 	}

@@ -73,15 +73,13 @@ func (m *Manager) workerLoop(ctx context.Context) {
 }
 
 func (m *Manager) determineStartStatus(j db.Job) (string, string) {
-	if jobDir, err := SafeJobDir(m.jobsDir, j.ID); err == nil {
-		if j.MP4State == db.ArtifactStateAvailable {
-			if _, _, ok := VerifyMP4(jobDir); ok {
-				if j.UploadEnabled {
-					return db.JobStatusUploading, "Preparing YouTube upload…"
-				}
-				return db.JobStatusAssembling, "Finalizing local MP4…"
-			}
+	if j.MP4State == db.ArtifactStateAvailable {
+		if j.UploadEnabled {
+			return db.JobStatusUploading, "Preparing YouTube upload…"
 		}
+		return db.JobStatusAssembling, "Finalizing local MP4…"
+	}
+	if jobDir, err := SafeJobDir(m.jobsDir, j.ID); err == nil {
 		if j.SegmentsState == db.ArtifactStateAvailable && AllLocalSegmentsPresent(jobDir) {
 			return db.JobStatusAssembling, "Starting FFmpeg stream-copy remux…"
 		}
@@ -145,7 +143,7 @@ func (m *Manager) processJob(workerCtx context.Context, job *db.Job) {
 
 	// 1. Skip download + assembly if a verified MP4 is already on disk.
 	if job.MP4State == db.ArtifactStateAvailable {
-		if mp4Path, _, ok := VerifyMP4(jobDir); ok {
+		if mp4Path, _, ok := m.verifyMP4(jobCtx, jobDir, job.DurationSeconds); ok {
 			m.cleanupJobSegments(jobCtx, job, jobDir)
 			m.finishOrUpload(jobCtx, job, settings, mp4Path, progress)
 			return

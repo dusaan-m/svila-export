@@ -6,7 +6,7 @@ Self-hosted Go web application for browsing Svila.ai recordings, remuxing HLS st
 
 - Go 1.26+
 - `templ`
-- `ffmpeg`
+- `ffmpeg` and `ffprobe` (both are provided by the FFmpeg package)
 
 ## Local Development
 

@@ -17,8 +17,9 @@ import (
 const maxStderrTailBytes = 8192
 
 type Runner struct {
-	FFmpegPath string
-	Now        func() time.Time
+	FFmpegPath   string
+	VerifyOutput func(context.Context, string, float64) error
+	Now          func() time.Time
 }
 
 func NewRunner(ffmpegPath string) *Runner {
@@ -27,8 +28,9 @@ func NewRunner(ffmpegPath string) *Runner {
 		bin = "ffmpeg"
 	}
 	return &Runner{
-		FFmpegPath: bin,
-		Now:        time.Now,
+		FFmpegPath:   bin,
+		VerifyOutput: VerifyMP4File,
+		Now:          time.Now,
 	}
 }
 
@@ -158,6 +160,14 @@ func (r *Runner) Remux(ctx context.Context, opts RemuxOptions) (*RemuxResult, er
 	if !info.Mode().IsRegular() || info.Size() <= 0 {
 		_ = os.Remove(opts.OutputPath)
 		return nil, errors.New("ffmpeg produced an empty or invalid MP4 output")
+	}
+	verifyOutput := r.VerifyOutput
+	if verifyOutput == nil {
+		verifyOutput = VerifyMP4File
+	}
+	if err := verifyOutput(ctx, opts.OutputPath, opts.DurationSeconds); err != nil {
+		_ = os.Remove(opts.OutputPath)
+		return nil, fmt.Errorf("verify output MP4 with ffprobe: %w", err)
 	}
 
 	elapsed := nowFn().Sub(startedAt).Seconds()

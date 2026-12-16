@@ -1014,13 +1014,31 @@ func (s *Store) DeleteJob(ctx context.Context, userID, id string) (*Job, error) 
 //   - youtube_processing -> returned for async monitor resumption
 func (s *Store) RecoverInProgressJobs(
 	ctx context.Context,
-	verifyMP4 func(jobID string) (size int64, ok bool),
+	verifyMP4 func(job Job) (size int64, ok bool),
 	cleanupPartialMP4 func(jobID string),
 ) (RecoveryResult, error) {
 	var result RecoveryResult
 	var partialMP4IDs []string
 
-	err := s.withTx(ctx, "recovery", func(tx *sql.Tx) error {
+	uploading, err := queryJobsList(ctx, s.db, `
+		SELECT `+jobSelectCols+`
+		FROM jobs
+		WHERE status = ?
+		ORDER BY created_at ASC, id ASC
+	`, JobStatusUploading)
+	if err != nil {
+		return RecoveryResult{}, fmt.Errorf("query interrupted uploading jobs: %w", err)
+	}
+	verifiedMP4s := make(map[string]int64, len(uploading))
+	for _, job := range uploading {
+		if verifyMP4 != nil {
+			if size, ok := verifyMP4(job); ok {
+				verifiedMP4s[job.ID] = size
+			}
+		}
+	}
+
+	err = s.withTx(ctx, "recovery", func(tx *sql.Tx) error {
 		nowStr := FormatTime(time.Now().UTC())
 
 		inProgress, err := queryJobsList(ctx, tx, `
@@ -1048,22 +1066,8 @@ func (s *Store) RecoverInProgressJobs(
 			result.RequeuedCount++
 		}
 
-		uploading, err := queryJobsList(ctx, tx, `
-			SELECT `+jobSelectCols+`
-			FROM jobs
-			WHERE status = ?
-			ORDER BY created_at ASC, id ASC
-		`, JobStatusUploading)
-		if err != nil {
-			return fmt.Errorf("query interrupted uploading jobs: %w", err)
-		}
-
 		for _, j := range uploading {
-			var size int64
-			var ok bool
-			if verifyMP4 != nil {
-				size, ok = verifyMP4(j.ID)
-			}
+			size, ok := verifiedMP4s[j.ID]
 			if ok {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE jobs
@@ -1088,7 +1092,7 @@ func (s *Store) RecoverInProgressJobs(
 				`,
 					JobStatusFailed,
 					ArtifactStateDeleted,
-					"Upload interrupted by server restart and local MP4 is missing — tap Retry to re-download.",
+					"Upload interrupted by server restart and local MP4 is missing or invalid — tap Retry to re-download.",
 					nowStr,
 					j.ID,
 				); err != nil {

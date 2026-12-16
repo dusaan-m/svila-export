@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/dusaan-m/svila-export/internal/ffmpeg"
 	"github.com/dusaan-m/svila-export/internal/hls"
 )
 
@@ -137,6 +139,20 @@ func SafeJobDir(jobsDir, jobID string) (string, error) {
 }
 
 func VerifyMP4(jobDir string) (string, int64, bool) {
+	return verifyMP4With(jobDir, 0, func(path string, duration float64) error {
+		return ffmpeg.VerifyMP4File(context.Background(), path, duration)
+	})
+}
+
+func verifyMP4With(jobDir string, expectedDurationSeconds float64, verify func(path string, duration float64) error) (string, int64, bool) {
+	mp4Path, size, ok := statMP4(jobDir)
+	if !ok || verify == nil || verify(mp4Path, expectedDurationSeconds) != nil {
+		return mp4Path, 0, false
+	}
+	return mp4Path, size, true
+}
+
+func statMP4(jobDir string) (string, int64, bool) {
 	if strings.TrimSpace(jobDir) == "" {
 		return "", 0, false
 	}

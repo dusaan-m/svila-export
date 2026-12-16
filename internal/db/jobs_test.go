@@ -294,8 +294,11 @@ func TestRecoverInProgressJobs(t *testing.T) {
 	var cleanedPartial []string
 	summary, err := store.RecoverInProgressJobs(
 		ctx,
-		func(jobID string) (int64, bool) {
-			if jobID == jUploadingWithMP4.ID {
+		func(job Job) (int64, bool) {
+			if job.ID == jUploadingWithMP4.ID {
+				if _, err := store.GetJob(ctx, job.ID); err != nil {
+					t.Fatalf("verification callback should run outside recovery transaction: %v", err)
+				}
 				return 99999, true
 			}
 			return 0, false

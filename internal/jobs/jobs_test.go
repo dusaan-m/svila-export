@@ -101,6 +101,28 @@ func newJobsHarness(t *testing.T) *jobsTestHarness {
 	}
 }
 
+func TestVerifyMP4RejectsCorruptNonemptyFile(t *testing.T) {
+	jobDir := t.TempDir()
+	path := filepath.Join(jobDir, "match.mp4")
+	if err := os.WriteFile(path, []byte("not an MP4"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, ok := verifyMP4With(jobDir, 12, func(string, float64) error {
+		return errors.New("invalid media")
+	}); ok {
+		t.Fatal("expected corrupt nonempty MP4 to be rejected")
+	}
+
+	var gotDuration float64
+	if _, size, ok := verifyMP4With(jobDir, 12, func(_ string, duration float64) error {
+		gotDuration = duration
+		return nil
+	}); !ok || size == 0 || gotDuration != 12 {
+		t.Fatalf("expected injected verifier to accept file with expected duration, size=%d ok=%v duration=%v", size, ok, gotDuration)
+	}
+}
+
 func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -161,7 +183,8 @@ func TestAssemblyCleanupRequiresCommittedMP4AndRecovers(t *testing.T) {
 			FreeSpace: func(string) (uint64, error) {
 				return 50 << 30, nil
 			},
-			Remuxer: remuxer,
+			Remuxer:     remuxer,
+			MP4Verifier: func(context.Context, string, float64) error { return nil },
 		})
 	}
 
@@ -316,6 +339,9 @@ func TestManagerStrictSingleTransferFIFOOrder(t *testing.T) {
 		Sealer:  h.sealer,
 		DataDir: h.dataDir,
 		JobsDir: h.jobsDir,
+		MP4Verifier: func(context.Context, string, float64) error {
+			return nil
+		},
 		FreeSpace: func(string) (uint64, error) {
 			return 50 << 30, nil
 		},
@@ -806,6 +832,11 @@ func TestManagerDiskGuardBeforeDownloadAndStartupRecovery(t *testing.T) {
 	_ = os.MkdirAll(jUpDir, 0o750)
 	_ = os.WriteFile(filepath.Join(jUpDir, "match.mp4"), []byte("complete-mp4-data"), 0o640)
 
+	jUpCorrupt := makeJob("rec_up_bad1", db.JobStatusUploading)
+	jUpCorruptDir, _ := SafeJobDir(h.jobsDir, jUpCorrupt.ID)
+	_ = os.MkdirAll(jUpCorruptDir, 0o750)
+	_ = os.WriteFile(filepath.Join(jUpCorruptDir, "match.mp4"), []byte("corrupt-but-nonempty"), 0o640)
+
 	jUpNoMP4 := makeJob("rec_up_no1", db.JobStatusUploading)
 	jYT := makeJob("rec_yt_001", db.JobStatusYouTubeProcessing)
 
@@ -815,6 +846,12 @@ func TestManagerDiskGuardBeforeDownloadAndStartupRecovery(t *testing.T) {
 		Sealer:  h.sealer,
 		DataDir: h.dataDir,
 		JobsDir: h.jobsDir,
+		MP4Verifier: func(_ context.Context, path string, _ float64) error {
+			if strings.Contains(path, jUpCorrupt.ID) {
+				return errors.New("corrupt MP4")
+			}
+			return nil
+		},
 		OnResumeYouTubeWatch: func(j db.Job) {
 			resumedYT = append(resumedYT, j.ID)
 		},
@@ -823,7 +860,7 @@ func TestManagerDiskGuardBeforeDownloadAndStartupRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecoverOnStartup: %v", err)
 	}
-	if summary.RequeuedCount != 1 || summary.ReadyCount != 1 || summary.FailedCount != 1 || summary.ResumedYouTubeCount != 1 {
+	if summary.RequeuedCount != 1 || summary.ReadyCount != 1 || summary.FailedCount != 2 || summary.ResumedYouTubeCount != 1 {
 		t.Fatalf("unexpected recovery summary: %+v", summary)
 	}
 	if !slices.Equal(resumedYT, []string{jYT.ID}) {
@@ -840,6 +877,10 @@ func TestManagerDiskGuardBeforeDownloadAndStartupRecovery(t *testing.T) {
 	gotUpNo, _ := h.store.GetJob(ctx, jUpNoMP4.ID)
 	if gotUpNo.Status != db.JobStatusFailed {
 		t.Fatalf("expected uploading-without-MP4 job failed, got %s", gotUpNo.Status)
+	}
+	gotUpCorrupt, _ := h.store.GetJob(ctx, jUpCorrupt.ID)
+	if gotUpCorrupt.Status != db.JobStatusFailed || gotUpCorrupt.MP4State != db.ArtifactStateDeleted {
+		t.Fatalf("expected uploading job with corrupt MP4 to fail recovery, got %+v", gotUpCorrupt)
 	}
 }
 

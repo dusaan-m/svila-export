@@ -123,6 +123,48 @@ func TestParseProgressStream(t *testing.T) {
 	}
 }
 
+func TestValidateProbeOutput(t *testing.T) {
+	tests := []struct {
+		name     string
+		probe    string
+		expected float64
+		wantErr  bool
+	}{
+		{
+			name:     "valid video and duration within tolerance",
+			probe:    `{"streams":[{"codec_type":"video"},{"codec_type":"audio"}],"format":{"duration":"101.5"}}`,
+			expected: 100,
+		},
+		{
+			name:     "reject audio only",
+			probe:    `{"streams":[{"codec_type":"audio"}],"format":{"duration":"100"}}`,
+			expected: 100,
+			wantErr:  true,
+		},
+		{
+			name:     "reject missing duration",
+			probe:    `{"streams":[{"codec_type":"video"}],"format":{"duration":"N/A"}}`,
+			expected: 100,
+			wantErr:  true,
+		},
+		{
+			name:     "reject implausible duration",
+			probe:    `{"streams":[{"codec_type":"video"}],"format":{"duration":"80"}}`,
+			expected: 100,
+			wantErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateProbeOutput([]byte(tt.probe), tt.expected)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateProbeOutput() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func requireFFmpeg(t *testing.T) string {
 	t.Helper()
 	bin, err := exec.LookPath("ffmpeg")
@@ -238,6 +280,47 @@ func TestRunnerRemuxRealFFmpeg(t *testing.T) {
 
 func TestRunnerErrorsAndCancellation(t *testing.T) {
 	ffmpegBin := requireFFmpeg(t)
+
+	t.Run("output_verification_failure_preserves_segments", func(t *testing.T) {
+		jobDir := t.TempDir()
+		genDir := t.TempDir()
+		tsData := generateRealTSSegments(t, genDir, 1)
+		segDir := filepath.Join(jobDir, "segments")
+		if err := os.MkdirAll(segDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(segDir, "000000.ts"), tsData[0], 0o640); err != nil {
+			t.Fatal(err)
+		}
+		playlistPath := filepath.Join(jobDir, "local.m3u8")
+		if err := os.WriteFile(playlistPath, []byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nsegments/000000.ts\n#EXT-X-ENDLIST\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyErr := errors.New("invalid output")
+		runner := NewRunner(ffmpegBin)
+		runner.VerifyOutput = func(_ context.Context, _ string, duration float64) error {
+			if duration != 1 {
+				t.Fatalf("verifier received expected duration %v, want 1", duration)
+			}
+			return verifyErr
+		}
+		outputPath := filepath.Join(jobDir, "match.mp4")
+		_, err := runner.Remux(context.Background(), RemuxOptions{
+			PlaylistPath:    playlistPath,
+			OutputPath:      outputPath,
+			DurationSeconds: 1,
+		})
+		if !errors.Is(err, verifyErr) {
+			t.Fatalf("expected verification error, got %v", err)
+		}
+		if _, statErr := os.Stat(outputPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("invalid output should be removed, got %v", statErr)
+		}
+		if _, statErr := os.Stat(segDir); statErr != nil {
+			t.Fatalf("segments should remain after verification failure: %v", statErr)
+		}
+	})
 
 	t.Run("missing_binary_path", func(t *testing.T) {
 		runner := NewRunner("/nonexistent/ffmpeg-missing-bin")

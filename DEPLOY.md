@@ -160,7 +160,7 @@ docker compose up -d --build
 
 If an active download, assembly, or YouTube upload was interrupted during restart:
 - `resolving`, `downloading`, and `assembling` jobs automatically return to the front of the FIFO queue (reusing already-downloaded `.ts` segments).
-- `uploading` jobs with a verified `match.mp4` safely transition to `ready` (*"Upload interrupted by server restart — tap Retry upload if it didn't finish on YouTube"*) to prevent duplicate uploads.
+- `uploading` jobs with a valid `match.mp4` (confirmed by `ffprobe` to contain video and have a plausible duration) safely transition to `ready` (*"Upload interrupted by server restart — tap Retry upload if it didn't finish on YouTube"*) to prevent duplicate uploads. Corrupt files are rejected and the job is marked failed.
 - `youtube_processing` jobs automatically resume SD/HD polling.
 
 ### Password Recovery CLI

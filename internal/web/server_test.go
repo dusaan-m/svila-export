@@ -145,10 +145,13 @@ func newTestEnvWith(t *testing.T, opts testEnvOptions) *testEnv {
 		freeSpaceFn = func(string) (uint64, error) { return 50 << 30, nil }
 	}
 	mgrCfg := jobs.ManagerConfig{
-		Store:     store,
-		Sealer:    sealer,
-		DataDir:   dataDir,
-		JobsDir:   cfg.JobsDir(),
+		Store:   store,
+		Sealer:  sealer,
+		DataDir: dataDir,
+		JobsDir: cfg.JobsDir(),
+		MP4Verifier: func(context.Context, string, float64) error {
+			return nil
+		},
 		FreeSpace: freeSpaceFn,
 	}
 	if opts.configureMgr != nil {
