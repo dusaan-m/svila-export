@@ -224,6 +224,9 @@ func TestDownloaderHappyPathConcurrencyAndResume(t *testing.T) {
 	if err := os.MkdirAll(segDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(jobDir, "source.sha256"), []byte(sourceIdentity(srv.URL+"/match/modified_playlist.m3u8", playlistBuf.String())+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
 	// Pre-populate 000000.ts (non-empty -> resume skips fetch) and 000001.ts (0 bytes -> must fetch).
 	if err := os.WriteFile(filepath.Join(segDir, "000000.ts"), segData[0], 0o640); err != nil {
 		t.Fatal(err)
@@ -295,6 +298,80 @@ func TestDownloaderHappyPathConcurrencyAndResume(t *testing.T) {
 	}
 	if _, err := os.Stat(res.SegmentsDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected segments dir removed, got err=%v", err)
+	}
+}
+
+func TestDownloaderRetryChangedPlaylistDoesNotReuseSegments(t *testing.T) {
+	oldPlaylist := "#EXTM3U\n#EXTINF:2,\nold.ts\n#EXTINF:2,\nmissing.ts\n#EXT-X-ENDLIST\n"
+	newPlaylist := "#EXTM3U\n#EXTINF:2,\nnew.ts\n#EXTINF:2,\ncomplete.ts\n#EXT-X-ENDLIST\n"
+	oldSegment := []byte("old segment")
+	newSegment := []byte("new segment")
+	completeSegment := []byte("completed segment")
+	var useNewPlaylist atomic.Bool
+	var oldHits atomic.Int32
+	var newHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/m.m3u8":
+			playlist := oldPlaylist
+			if useNewPlaylist.Load() {
+				playlist = newPlaylist
+			}
+			_, _ = w.Write([]byte(playlist))
+		case "/old.ts":
+			oldHits.Add(1)
+			_, _ = w.Write(oldSegment)
+		case "/missing.ts":
+			w.WriteHeader(http.StatusNotFound)
+		case "/new.ts":
+			newHits.Add(1)
+			_, _ = w.Write(newSegment)
+		case "/complete.ts":
+			_, _ = w.Write(completeSegment)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	jobDir := t.TempDir()
+	dl := NewDownloader(srv.Client())
+	opts := DownloadOptions{
+		JobDir:         jobDir,
+		PlaylistURL:    srv.URL + "/m.m3u8",
+		Concurrency:    1,
+		MaxAttempts:    1,
+		RetryBaseDelay: time.Millisecond,
+	}
+	if _, err := dl.Download(context.Background(), opts); err == nil {
+		t.Fatal("expected first download to report missing segment")
+	}
+	oldPath := filepath.Join(jobDir, "segments", "000000.ts")
+	if got, err := os.ReadFile(oldPath); err != nil || !bytes.Equal(got, oldSegment) {
+		t.Fatalf("expected partial segment to remain for safe resume, got %q, err=%v", got, err)
+	}
+
+	// Simulate an interrupted manifest update: source.m3u8 changed, local.m3u8 did not.
+	if err := os.WriteFile(filepath.Join(jobDir, "source.m3u8"), []byte(newPlaylist), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	useNewPlaylist.Store(true)
+	res, err := dl.Download(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("retry with changed playlist failed: %v", err)
+	}
+	if oldHits.Load() != 1 || newHits.Load() != 1 {
+		t.Fatalf("expected old/new segment requests once each, got old=%d new=%d", oldHits.Load(), newHits.Load())
+	}
+	for name, want := range map[string][]byte{
+		"000000.ts": newSegment,
+		"000001.ts": completeSegment,
+	} {
+		got, err := os.ReadFile(filepath.Join(res.SegmentsDir, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s contents = %q, err=%v; want %q", name, got, err, want)
+		}
 	}
 }
 

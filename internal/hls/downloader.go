@@ -2,6 +2,7 @@ package hls
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -188,6 +189,9 @@ func (d *Downloader) Download(ctx context.Context, opts DownloadOptions) (*Downl
 
 	sourcePlaylistPath := filepath.Join(opts.JobDir, "source.m3u8")
 	localPlaylistPath := filepath.Join(opts.JobDir, "local.m3u8")
+	if err := prepareSegmentCache(opts.JobDir, segmentsDir, opts.PlaylistURL, playlistText); err != nil {
+		return nil, fmt.Errorf("prepare segment cache: %w", err)
+	}
 	if err := atomicWriteFile(sourcePlaylistPath, []byte(playlistText), 0o640); err != nil {
 		return nil, fmt.Errorf("write source.m3u8: %w", err)
 	}
@@ -388,6 +392,32 @@ func (d *Downloader) Download(ctx context.Context, opts DownloadOptions) (*Downl
 		SegmentCount:       segmentCount,
 		DownloadedBytes:    totalBytes,
 	}, nil
+}
+
+func prepareSegmentCache(jobDir, segmentsDir, playlistURL, playlistText string) error {
+	identityPath := filepath.Join(jobDir, "source.sha256")
+	identity := sourceIdentity(playlistURL, playlistText)
+
+	previousIdentity, err := os.ReadFile(identityPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read source identity: %w", err)
+	}
+	if err != nil || strings.TrimSpace(string(previousIdentity)) != identity {
+		if err := os.RemoveAll(segmentsDir); err != nil {
+			return fmt.Errorf("remove stale segments: %w", err)
+		}
+		if err := os.MkdirAll(segmentsDir, 0o750); err != nil {
+			return fmt.Errorf("recreate segments dir: %w", err)
+		}
+	}
+	if err := atomicWriteFile(identityPath, []byte(identity+"\n"), 0o640); err != nil {
+		return fmt.Errorf("write source identity: %w", err)
+	}
+	return nil
+}
+
+func sourceIdentity(playlistURL, playlistText string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(playlistURL+"\x00"+playlistText)))
 }
 
 func CleanupSegments(segmentDir string) error {
