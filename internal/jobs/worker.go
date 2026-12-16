@@ -562,6 +562,11 @@ func (m *Manager) finishOrUpload(
 		return
 	}
 
+	if strings.TrimSpace(job.YouTubeVideoID) != "" {
+		m.finishAcceptedUpload(jobCtx, job, settings, job.YouTubeVideoID, job.YouTubeURL, progress, true)
+		return
+	}
+
 	if !job.UploadEnabled {
 		progress.Stage = db.JobStatusCompleted
 		progress.Detail = "MP4 ready for preview and download."
@@ -647,18 +652,33 @@ func (m *Manager) finishOrUpload(
 		return
 	}
 
-	now := m.now()
-	ytProc := YouTubeProcessing{
-		ProcessingStatus: "processing",
-		CheckedAt:        &now,
-	}
-	msg := "Uploaded to YouTube; checking video processing…"
-	if res.PlaylistError != "" {
-		msg = fmt.Sprintf("Uploaded to YouTube, but failed to add to playlist (%s). Checking video processing…", res.PlaylistError)
-	} else if res.PlaylistAdded {
-		msg = "Uploaded to YouTube and added to playlist; checking video processing…"
+	if res == nil || strings.TrimSpace(res.VideoID) == "" {
+		m.failJob(job, "YouTube upload succeeded without returning a video ID.", progress)
+		return
 	}
 
+	m.finishAcceptedUpload(jobCtx, job, settings, res.VideoID, res.VideoURL, progress, false)
+}
+
+func (m *Manager) finishAcceptedUpload(
+	jobCtx context.Context,
+	job *db.Job,
+	settings *db.UserSettings,
+	videoID, videoURL string,
+	progress JobProgress,
+	preservePlaylistResult bool,
+) {
+	now := m.now()
+	ytProc := YouTubeProcessing{ProcessingStatus: "processing", CheckedAt: &now}
+	if existing := ParseYouTubeProcessing(job.YTProcessingJSON); existing != nil {
+		ytProc = *existing
+		ytProc.CheckedAt = &now
+	}
+	playlistAdded, playlistError := false, ""
+	if preservePlaylistResult {
+		playlistAdded, playlistError = job.PlaylistAdded, job.PlaylistError
+	}
+	msg := "Uploaded to YouTube; checking video processing…"
 	progress.Stage = db.JobStatusYouTubeProcessing
 	progress.Detail = msg
 	if progress.Upload != nil {
@@ -667,23 +687,45 @@ func (m *Manager) finishOrUpload(
 		progress.Upload.Detail = "Uploaded to YouTube."
 	}
 
-	ytJob, err := m.store.UpdateJobUploadComplete(
-		jobCtx,
-		job.ID,
-		res.VideoID,
-		res.VideoURL,
-		res.PlaylistAdded,
-		res.PlaylistError,
-		msg,
-		MarshalProgressJSON(progress),
-		MarshalYouTubeProcessing(ytProc),
-	)
-	if err != nil {
-		if m.handleCtxError(jobCtx, job) {
-			return
+	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// A cancelled request must not discard an accepted upload. Retry only the
+	// local write, never the remote insert, within the shutdown budget.
+	var ytJob *db.Job
+	var err error
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		ytJob, err = m.store.UpdateJobUploadComplete(
+			persistCtx,
+			job.ID,
+			videoID,
+			videoURL,
+			playlistAdded,
+			playlistError,
+			msg,
+			MarshalProgressJSON(progress),
+			MarshalYouTubeProcessing(ytProc),
+		)
+		if err == nil || errors.Is(err, db.ErrNotFound) || persistCtx.Err() != nil {
+			break
 		}
-		m.failJob(job, err.Error(), progress)
+		select {
+		case <-persistCtx.Done():
+		case <-time.After(delay):
+			continue
+		}
+		break
+	}
+	cancel()
+	if err != nil {
+		m.logger.Error("persist accepted YouTube upload failed", "job_id", job.ID, "video_id", videoID, "err", err)
 		return
+	}
+
+	if !ytJob.PlaylistAdded && ytJob.PlaylistError == "" && strings.TrimSpace(ytJob.TargetPlaylistID) != "" {
+		if updated, addErr := m.addVideoToPlaylistAndPersist(jobCtx, ytJob); updated != nil {
+			ytJob = updated
+		} else if addErr != nil {
+			m.logger.Error("persist YouTube playlist result failed", "job_id", job.ID, "err", addErr)
+		}
 	}
 
 	if latestSettings, sErr := m.store.GetUserSettings(jobCtx, ytJob.UserID); sErr == nil {
@@ -699,6 +741,31 @@ func (m *Manager) finishOrUpload(
 
 	m.emitTransition(ytJob, true, false)
 	m.launchYouTubeMonitor(*ytJob)
+}
+
+func (m *Manager) addVideoToPlaylistAndPersist(ctx context.Context, job *db.Job) (*db.Job, error) {
+	var addErr error
+	if m.playlistAdder == nil {
+		addErr = errors.New("YouTube playlist service is unavailable")
+	} else {
+		addErr = m.playlistAdder.AddVideoToPlaylist(ctx, job.UserID, job.TargetPlaylistID, job.YouTubeVideoID)
+	}
+
+	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	updated, err := m.store.UpdateJobPlaylistResult(persistCtx, job.UserID, job.ID, addErr == nil, errorMessage(addErr))
+	if err != nil {
+		return nil, err
+	}
+	m.emitCardUpdate(updated)
+	return updated, addErr
+}
+
+func errorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func (m *Manager) handleCtxError(jobCtx context.Context, job *db.Job) bool {

@@ -15,7 +15,6 @@ import (
 	"github.com/dusaan-m/svila-export/internal/jobs"
 )
 
-// Playlist insertion failure does NOT fail the overall upload; PlaylistError is populated instead.
 func (s *Service) Upload(
 	ctx context.Context,
 	job db.Job,
@@ -68,15 +67,6 @@ func (s *Service) Upload(
 	result := &jobs.UploadResult{
 		VideoID:  created.Id,
 		VideoURL: videoURL,
-	}
-
-	if playlistID := strings.TrimSpace(job.TargetPlaylistID); playlistID != "" {
-		if plErr := s.AddVideoToPlaylist(ctx, job.UserID, playlistID, created.Id); plErr != nil {
-			result.PlaylistAdded = false
-			result.PlaylistError = plErr.Error()
-		} else {
-			result.PlaylistAdded = true
-		}
 	}
 
 	return result, nil

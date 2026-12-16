@@ -867,6 +867,112 @@ func (f *fakeStatusChecker) CheckVideoProcessing(ctx context.Context, userID, vi
 	return f.fn(ctx, userID, videoID)
 }
 
+func TestAcceptedYouTubeUploadPersistsAfterCancellationBeforePlaylist(t *testing.T) {
+	h := newJobsHarness(t)
+	ctx := context.Background()
+
+	settings, err := h.store.GetUserSettings(ctx, h.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SaveYouTubeTokens(ctx, h.user.ID, []byte("sealed-token"), time.Now(), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	job, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:           h.user.ID,
+		SourceURL:        "https://app.svila.ai/videos/cancel_after_upload",
+		SvilaVideoID:     "cancel_after_upload",
+		TargetPlaylistID: "PL_01",
+		UploadEnabled:    true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uploadCalls := atomic.Int32{}
+	var cancelUpload context.CancelFunc
+	mgr := NewManager(ManagerConfig{
+		Store: h.store,
+		Uploader: &fakeUploader{fn: func(context.Context, db.Job, db.UserSettings, string, func(UploadMetrics)) (*UploadResult, error) {
+			uploadCalls.Add(1)
+			cancelUpload()
+			return &UploadResult{VideoID: "yt_accepted", VideoURL: "https://www.youtube.com/watch?v=yt_accepted"}, nil
+		}},
+		PlaylistAdder: &fakePlaylistAdder{fn: func(ctx context.Context, _, _, _ string) error {
+			return ctx.Err()
+		}},
+	})
+	jobCtx, cancel := context.WithCancel(ctx)
+	cancelUpload = cancel
+	mp4Path := filepath.Join(t.TempDir(), "match.mp4")
+	if err := os.WriteFile(mp4Path, []byte("mp4"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.finishOrUpload(jobCtx, job, settings, mp4Path, JobProgress{})
+
+	got, err := h.store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uploadCalls.Load() != 1 || got.YouTubeVideoID != "yt_accepted" || got.Status != db.JobStatusYouTubeProcessing {
+		t.Fatalf("accepted upload was not durably recorded after cancellation: calls=%d job=%+v", uploadCalls.Load(), got)
+	}
+	if got.PlaylistAdded || !strings.Contains(got.PlaylistError, context.Canceled.Error()) {
+		t.Fatalf("expected canceled playlist insertion to be persisted for retry, got %+v", got)
+	}
+}
+
+func TestRequeuedAcceptedYouTubeUploadDoesNotUploadAgain(t *testing.T) {
+	h := newJobsHarness(t)
+	ctx := context.Background()
+
+	job, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:        h.user.ID,
+		SourceURL:     "https://app.svila.ai/videos/retry_accepted",
+		SvilaVideoID:  "retry_accepted",
+		UploadEnabled: true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateJobUploadComplete(ctx, job.ID, "yt_accepted", "https://www.youtube.com/watch?v=yt_accepted", false, "", "Checking…", "{}", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateJobYouTubeProcessing(ctx, job.ID, db.JobStatusCancelled, "Cancelled", "{}", false); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := h.store.RequeueJob(ctx, h.user.ID, job.ID, db.RequeueJobOptions{
+		AllowedStatuses: []string{db.JobStatusCancelled},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uploadCalls := atomic.Int32{}
+	mgr := NewManager(ManagerConfig{
+		Store: h.store,
+		Uploader: &fakeUploader{fn: func(context.Context, db.Job, db.UserSettings, string, func(UploadMetrics)) (*UploadResult, error) {
+			uploadCalls.Add(1)
+			return nil, errors.New("must not upload an already accepted video")
+		}},
+	})
+	settings, err := h.store.GetUserSettings(ctx, h.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.finishOrUpload(ctx, requeued, settings, "", JobProgress{})
+
+	got, err := h.store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uploadCalls.Load() != 0 || got.Status != db.JobStatusYouTubeProcessing || got.YouTubeVideoID != "yt_accepted" {
+		t.Fatalf("requeued accepted upload was uploaded again: calls=%d job=%+v", uploadCalls.Load(), got)
+	}
+}
+
 func TestManagerNonBlockingYouTubeMonitorPlaylistRetryAndRetention(t *testing.T) {
 	h := newJobsHarness(t)
 	ctx := context.Background()
@@ -941,19 +1047,30 @@ func TestManagerNonBlockingYouTubeMonitorPlaylistRetryAndRetention(t *testing.T)
 			onProgress(UploadMetrics{Percent: 50, UploadedBytes: 7, TotalBytes: 15, Detail: "Uploading 50%"})
 			if job.SvilaVideoID == "yt_first_01" {
 				return &UploadResult{
-					VideoID:       "ytv_001",
-					VideoURL:      "https://www.youtube.com/watch?v=ytv_001",
-					PlaylistAdded: false,
-					PlaylistError: "playlist not found",
+					VideoID:  "ytv_001",
+					VideoURL: "https://www.youtube.com/watch?v=ytv_001",
 				}, nil
 			}
 			return &UploadResult{
-				VideoID:       "ytv_002",
-				VideoURL:      "https://www.youtube.com/watch?v=ytv_002",
-				PlaylistAdded: true,
+				VideoID:  "ytv_002",
+				VideoURL: "https://www.youtube.com/watch?v=ytv_002",
 			}, nil
 		}},
 		PlaylistAdder: &fakePlaylistAdder{fn: func(ctx context.Context, userID, playlistID, videoID string) error {
+			uploaded, err := h.store.ListJobsByUser(ctx, userID, 10)
+			if err != nil {
+				return fmt.Errorf("list jobs before playlist insertion: %w", err)
+			}
+			persisted := false
+			for _, candidate := range uploaded {
+				if candidate.YouTubeVideoID == videoID {
+					persisted = true
+					break
+				}
+			}
+			if !persisted {
+				return fmt.Errorf("playlist insertion started before video ID %q was persisted", videoID)
+			}
 			if playlistAttempt.Add(1) == 1 {
 				return errors.New("temporary playlist api error")
 			}
@@ -1055,10 +1172,7 @@ func TestManagerNonBlockingYouTubeMonitorPlaylistRetryAndRetention(t *testing.T)
 		t.Fatalf("expected download-only job MP4 preserved under after_upload mode, got %s", gDL.MP4State)
 	}
 
-	// Retry playlist once (fails), then again (succeeds).
-	if _, err := mgr.RetryAddToPlaylist(ctx, h.user.ID, j1.ID); err == nil {
-		t.Fatal("expected first RetryAddToPlaylist attempt to fail")
-	}
+	// Retry the failed insertion and verify the result is persisted.
 	g1AfterFail, _ := h.store.GetJob(ctx, j1.ID)
 	if g1AfterFail.PlaylistAdded || !strings.Contains(g1AfterFail.PlaylistError, "temporary playlist api error") {
 		t.Fatalf("expected updated playlist error, got %+v", g1AfterFail)
@@ -1170,10 +1284,11 @@ func TestManagerYouTubeAuthExpiredDuringUploadAndRecoveryMonitor(t *testing.T) {
 
 	// Test startup recovery automatically resumes monitoring a youtube_processing job (including non-HD 480p completion).
 	jYT, err := h.store.CreateJobChecked(ctx, db.CreateJobParams{
-		UserID:        h.user.ID,
-		SourceURL:     "https://app.svila.ai/videos/rec_yt_sd",
-		SvilaVideoID:  "rec_yt_sd",
-		UploadEnabled: true,
+		UserID:           h.user.ID,
+		SourceURL:        "https://app.svila.ai/videos/rec_yt_sd",
+		SvilaVideoID:     "rec_yt_sd",
+		TargetPlaylistID: "PL_RECOVER",
+		UploadEnabled:    true,
 	}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -1189,6 +1304,12 @@ func TestManagerYouTubeAuthExpiredDuringUploadAndRecoveryMonitor(t *testing.T) {
 		JobsDir:               h.jobsDir,
 		YouTubePollInterval:   15 * time.Millisecond,
 		YouTubeMonitorTimeout: 2 * time.Second,
+		PlaylistAdder: &fakePlaylistAdder{fn: func(ctx context.Context, userID, playlistID, videoID string) error {
+			if playlistID != "PL_RECOVER" || videoID != "ytv_sd_480" {
+				t.Fatalf("unexpected recovered playlist insertion: playlist=%q video=%q", playlistID, videoID)
+			}
+			return nil
+		}},
 		StatusChecker: &fakeStatusChecker{fn: func(ctx context.Context, userID, videoID string) (*YouTubeProcessing, error) {
 			return &YouTubeProcessing{
 				Playable:         true,
@@ -1209,7 +1330,7 @@ func TestManagerYouTubeAuthExpiredDuringUploadAndRecoveryMonitor(t *testing.T) {
 
 	waitForCondition(t, 5*time.Second, func() bool {
 		g, _ := h.store.GetJob(ctx, jYT.ID)
-		return g.Status == db.JobStatusCompleted
+		return g.Status == db.JobStatusCompleted && g.PlaylistAdded
 	}, "recovered 480p youtube_processing job completes")
 }
 

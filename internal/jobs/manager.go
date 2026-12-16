@@ -91,12 +91,12 @@ type Manager struct {
 	eventMu sync.RWMutex
 	onEvent func(Event)
 
-	mu              sync.Mutex
-	started         bool
-	runCtx          context.Context
-	runCancel       context.CancelFunc
-	workerDone      chan struct{}
-	sweeperDone     chan struct{}
+	mu                sync.Mutex
+	started           bool
+	runCtx            context.Context
+	runCancel         context.CancelFunc
+	workerDone        chan struct{}
+	sweeperDone       chan struct{}
 	pendingMonitors   []db.Job
 	pendingSvilaWaits []db.Job
 	activeJobID       string
@@ -756,20 +756,7 @@ func (m *Manager) RetryAddToPlaylist(ctx context.Context, userID, jobID string) 
 		return nil, ErrYouTubeNotConnected
 	}
 
-	if addErr := m.playlistAdder.AddVideoToPlaylist(ctx, userID, job.TargetPlaylistID, job.YouTubeVideoID); addErr != nil {
-		updated, updErr := m.store.UpdateJobPlaylistResult(ctx, userID, jobID, false, addErr.Error())
-		if updErr == nil {
-			m.emitCardUpdate(updated)
-		}
-		return updated, addErr
-	}
-
-	updated, err := m.store.UpdateJobPlaylistResult(ctx, userID, jobID, true, "")
-	if err != nil {
-		return nil, err
-	}
-	m.emitCardUpdate(updated)
-	return updated, nil
+	return m.addVideoToPlaylistAndPersist(ctx, job)
 }
 
 func (m *Manager) DeleteMP4(ctx context.Context, userID, jobID string) (*db.Job, error) {

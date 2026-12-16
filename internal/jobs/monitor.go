@@ -46,6 +46,13 @@ func (m *Manager) launchYouTubeMonitor(job db.Job) {
 			delete(m.monitors, job.ID)
 			m.monitorMu.Unlock()
 		}()
+		if !job.PlaylistAdded && job.PlaylistError == "" && strings.TrimSpace(job.TargetPlaylistID) != "" {
+			if updated, err := m.addVideoToPlaylistAndPersist(monCtx, &job); updated != nil {
+				job = *updated
+			} else if err != nil {
+				m.logger.Error("recover YouTube playlist insertion failed", "job_id", job.ID, "err", err)
+			}
+		}
 		m.monitorYouTubeJob(monCtx, job)
 	}()
 }

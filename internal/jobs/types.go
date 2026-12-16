@@ -76,10 +76,8 @@ type MediaRemuxer interface {
 }
 
 type UploadResult struct {
-	VideoID       string
-	VideoURL      string
-	PlaylistAdded bool
-	PlaylistError string
+	VideoID  string
+	VideoURL string
 }
 
 type YouTubeUploader interface {

@@ -566,8 +566,16 @@ func TestResumableMultiChunkUploadPlaylistsAndMonitor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Upload failed: %v", err)
 	}
-	if res.VideoID != "yt_uploaded_1" || res.VideoURL != "https://www.youtube.com/watch?v=yt_uploaded_1" || !res.PlaylistAdded || res.PlaylistError != "" {
+	if res.VideoID != "yt_uploaded_1" || res.VideoURL != "https://www.youtube.com/watch?v=yt_uploaded_1" {
 		t.Fatalf("unexpected UploadResult: %+v", res)
+	}
+	mu.Lock()
+	if playlistRequests != 0 {
+		t.Fatalf("Upload inserted into playlist; expected playlist insertion to be a separate step, got %d request(s)", playlistRequests)
+	}
+	mu.Unlock()
+	if err := svc.AddVideoToPlaylist(ctx, h.user.ID, "PL1", res.VideoID); err != nil {
+		t.Fatalf("AddVideoToPlaylist: %v", err)
 	}
 
 	mu.Lock()
@@ -596,7 +604,7 @@ func TestResumableMultiChunkUploadPlaylistsAndMonitor(t *testing.T) {
 		t.Fatalf("expected intermediate and 100%% progress callbacks, got %+v", progressUpdates)
 	}
 
-	// Upload with playlist failure must STILL return the video without error, setting PlaylistError.
+	// Upload remains successful independently of a later playlist insertion failure.
 	playlistShouldFail.Store(true)
 	resPartial, err := svc.Upload(ctx, db.Job{
 		ID:               "job_up_2",
@@ -607,10 +615,13 @@ func TestResumableMultiChunkUploadPlaylistsAndMonitor(t *testing.T) {
 		TargetPlaylistID: "PL_MISSING",
 	}, *st, mp4Path, nil)
 	if err != nil {
-		t.Fatalf("expected upload to succeed on playlist failure, got %v", err)
+		t.Fatalf("expected upload to succeed independently of playlist insertion, got %v", err)
 	}
-	if resPartial.VideoID != "yt_uploaded_1" || resPartial.PlaylistAdded || !strings.Contains(resPartial.PlaylistError, "not found") {
-		t.Fatalf("unexpected partial failure result: %+v", resPartial)
+	if resPartial.VideoID != "yt_uploaded_1" {
+		t.Fatalf("unexpected upload result: %+v", resPartial)
+	}
+	if err := svc.AddVideoToPlaylist(ctx, h.user.ID, "PL_MISSING", resPartial.VideoID); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected separate playlist insertion to fail, got %v", err)
 	}
 
 	// ListPlaylists pagination + 5-min cache + forceRefresh + DisconnectUser cache invalidation.
