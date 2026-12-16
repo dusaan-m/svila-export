@@ -247,16 +247,51 @@ func (s *Store) GetJobForUser(ctx context.Context, userID, id string) (*Job, err
 	return getJobForUserExec(ctx, s.db, userID, id)
 }
 
-func (s *Store) ListJobsByUser(ctx context.Context, userID string, limit int) ([]Job, error) {
-	if limit <= 0 {
-		limit = 100
+// ListJobsByUser includes all active jobs and limits only the most recent history.
+func (s *Store) ListJobsByUser(ctx context.Context, userID string, historyLimit int) ([]Job, error) {
+	if historyLimit <= 0 {
+		historyLimit = 100
 	}
-	jobs, err := queryJobsList(ctx, s.db,
-		`SELECT `+jobSelectCols+` FROM jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
-		userID, limit,
-	)
+
+	activeStatuses := []string{
+		JobStatusWaitingSvila,
+		JobStatusQueued,
+		JobStatusResolving,
+		JobStatusDownloading,
+		JobStatusAssembling,
+		JobStatusUploading,
+		JobStatusYouTubeProcessing,
+	}
+	statusPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(activeStatuses)), ",")
+	query := `
+		WITH active_jobs AS (
+			SELECT ` + jobSelectCols + ` FROM jobs
+			WHERE user_id = ? AND status IN (` + statusPlaceholders + `)
+		), recent_history AS (
+			SELECT ` + jobSelectCols + ` FROM jobs
+			WHERE user_id = ? AND status NOT IN (` + statusPlaceholders + `)
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		)
+		SELECT * FROM active_jobs
+		UNION ALL
+		SELECT * FROM recent_history
+		ORDER BY created_at DESC, id DESC
+	`
+	args := make([]any, 0, len(activeStatuses)*2+3)
+	args = append(args, userID)
+	for _, status := range activeStatuses {
+		args = append(args, status)
+	}
+	args = append(args, userID)
+	for _, status := range activeStatuses {
+		args = append(args, status)
+	}
+	args = append(args, historyLimit)
+
+	jobs, err := queryJobsList(ctx, s.db, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list jobs: %w", err)
+		return nil, fmt.Errorf("list dashboard jobs: %w", err)
 	}
 	return jobs, nil
 }

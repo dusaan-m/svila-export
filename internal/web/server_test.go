@@ -905,6 +905,102 @@ PingSeen:
 DrainDone:
 }
 
+func TestDashboardJobViewsKeepActiveJobsBeyondHistoryLimit(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	cookie := env.loginCookie(t, "owner", "correct-padel-password")
+
+	active, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+		UserID:       env.owner.ID,
+		SourceURL:    "https://app.svila.ai/videos/active-old",
+		SvilaVideoID: "active-old",
+		Title:        "Active job",
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateJobChecked active: %v", err)
+	}
+	if _, err := env.store.DB().ExecContext(ctx, `UPDATE jobs SET created_at = ? WHERE id = ?`, db.FormatTime(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)), active.ID); err != nil {
+		t.Fatalf("age active job: %v", err)
+	}
+	for i := 0; i < 101; i++ {
+		videoID := fmt.Sprintf("history-%03d", i)
+		history, err := env.store.CreateJobChecked(ctx, db.CreateJobParams{
+			UserID:       env.owner.ID,
+			SourceURL:    "https://app.svila.ai/videos/" + videoID,
+			SvilaVideoID: videoID,
+			Title:        videoID,
+		}, false)
+		if err != nil {
+			t.Fatalf("CreateJobChecked history %d: %v", i, err)
+		}
+		if _, err := env.store.UpdateJobStage(ctx, history.ID, db.JobStatusCompleted, "Done", "{}", true); err != nil {
+			t.Fatalf("UpdateJobStage history %d: %v", i, err)
+		}
+	}
+
+	assertActiveInHTML := func(label, body string) {
+		t.Helper()
+		if !strings.Contains(body, active.ID) {
+			t.Errorf("%s omitted active job %q", label, active.ID)
+		}
+	}
+
+	dashboardReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashboardReq.AddCookie(cookie)
+	dashboardRec := httptest.NewRecorder()
+	env.server.ServeHTTP(dashboardRec, dashboardReq)
+	if dashboardRec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d: %s", dashboardRec.Code, dashboardRec.Body.String())
+	}
+	assertActiveInHTML("initial dashboard", dashboardRec.Body.String())
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/jobs", nil)
+	listReq.AddCookie(cookie)
+	listRec := httptest.NewRecorder()
+	env.server.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs status = %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Jobs []jobJSON `json:"jobs"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil {
+		t.Fatalf("decode /api/jobs response: %v", err)
+	}
+	foundActive := false
+	for _, job := range listBody.Jobs {
+		foundActive = foundActive || job.ID == active.ID
+	}
+	if !foundActive || len(listBody.Jobs) != 101 {
+		t.Fatalf("expected active job and 100 history rows in list, foundActive=%v count=%d", foundActive, len(listBody.Jobs))
+	}
+
+	partialReq := httptest.NewRequest(http.MethodGet, "/partials/jobs", nil)
+	partialReq.AddCookie(cookie)
+	partialRec := httptest.NewRecorder()
+	env.server.ServeHTTP(partialRec, partialReq)
+	if partialRec.Code != http.StatusOK {
+		t.Fatalf("GET /partials/jobs status = %d: %s", partialRec.Code, partialRec.Body.String())
+	}
+	assertActiveInHTML("OOB partial", partialRec.Body.String())
+
+	client, unsubscribe := env.sse.Subscribe(env.owner.ID)
+	defer unsubscribe()
+	env.server.handleJobEvent(jobs.Event{
+		Kind:          jobs.EventTransition,
+		UserID:        env.owner.ID,
+		ActiveChanged: true,
+	})
+	select {
+	case message := <-client.C:
+		if !strings.Contains(string(message), "event: jobs-active") || !strings.Contains(string(message), active.ID) {
+			t.Fatalf("SSE active update omitted active job: %s", message)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE active update")
+	}
+}
+
 func CreateJobInputForWebTest(urlStr, title string) jobs.CreateJobInput {
 	return jobs.CreateJobInput{
 		URL:              urlStr,

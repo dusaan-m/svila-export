@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -506,6 +507,68 @@ func TestListJobsByUserAndSvilaIDs(t *testing.T) {
 		if j.ID != j1.ID && j.ID != j2.ID {
 			t.Fatalf("unexpected job ID %q", j.ID)
 		}
+	}
+}
+
+func TestListJobsByUserKeepsActiveJobsOutsideHistoryLimit(t *testing.T) {
+	ctx := context.Background()
+	store, owner, _ := openTestDBWithUsers(t)
+
+	active, err := store.CreateJobChecked(ctx, CreateJobParams{
+		UserID:       owner.ID,
+		SourceURL:    "https://app.svila.ai/videos/active-old",
+		SvilaVideoID: "active-old",
+		Title:        "Active job",
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateJobChecked active: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET created_at = ? WHERE id = ?`, FormatTime(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)), active.ID); err != nil {
+		t.Fatalf("age active job: %v", err)
+	}
+
+	for i := 0; i < 101; i++ {
+		videoID := fmt.Sprintf("history-%03d", i)
+		history, err := store.CreateJobChecked(ctx, CreateJobParams{
+			UserID:       owner.ID,
+			SourceURL:    "https://app.svila.ai/videos/" + videoID,
+			SvilaVideoID: videoID,
+			Title:        videoID,
+		}, false)
+		if err != nil {
+			t.Fatalf("CreateJobChecked history %d: %v", i, err)
+		}
+		if _, err := store.UpdateJobStage(ctx, history.ID, JobStatusCompleted, "Done", "{}", true); err != nil {
+			t.Fatalf("UpdateJobStage history %d: %v", i, err)
+		}
+	}
+
+	rows, err := store.ListJobsByUser(ctx, owner.ID, 100)
+	if err != nil {
+		t.Fatalf("ListJobsByUser: %v", err)
+	}
+	if len(rows) != 101 {
+		t.Fatalf("expected active job plus 100 history jobs, got %d", len(rows))
+	}
+
+	foundActive := false
+	historyCount := 0
+	for _, row := range rows {
+		if row.ID == active.ID {
+			foundActive = true
+		}
+		if !row.IsActive() {
+			historyCount++
+			if row.SvilaVideoID == "history-000" {
+				t.Fatal("expected oldest history job to be outside the history limit")
+			}
+		}
+	}
+	if !foundActive {
+		t.Fatal("expected active job to be returned despite being older than 100 history jobs")
+	}
+	if historyCount != 100 {
+		t.Fatalf("expected 100 history jobs, got %d", historyCount)
 	}
 }
 
