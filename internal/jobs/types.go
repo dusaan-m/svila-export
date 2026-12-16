@@ -35,12 +35,18 @@ var (
 type LowDiskSpaceError struct {
 	FreeBytes     uint64
 	RequiredBytes uint64
+	AssemblyBytes uint64
 	MinGB         int
 	DataDir       string
 }
 
 func (e *LowDiskSpaceError) Error() string {
 	freeGiB := float64(e.FreeBytes) / float64(1<<30)
+	if e.AssemblyBytes > 0 {
+		assemblyGiB := float64(e.AssemblyBytes) / float64(1<<30)
+		return fmt.Sprintf("low disk space on %s: %.2f GiB free, but assembly needs about %.2f GiB plus the %d GiB reserve — free space or lower the guard in Settings",
+			e.DataDir, freeGiB, assemblyGiB, e.MinGB)
+	}
 	return fmt.Sprintf("low disk space on %s: %.2f GiB free, but minimum guard requires %d GiB — free space or lower the guard in Settings",
 		e.DataDir, freeGiB, e.MinGB)
 }

@@ -17,6 +17,8 @@ import (
 	"github.com/dusaan-m/svila-export/internal/svila"
 )
 
+const diskCheckInterval = 2 * time.Second
+
 type progressThrottler struct {
 	mu      sync.Mutex
 	lastSSE time.Time
@@ -293,8 +295,13 @@ func (m *Manager) runDownloadStage(
 		return nil, false
 	}
 
+	downloadCtx, stopDiskMonitor, diskMonitorDone := monitorFreeDisk(jobCtx, m.freeSpace, m.dataDir, settings.MinFreeDiskGB, diskCheckInterval)
+	defer func() {
+		stopDiskMonitor(nil)
+		<-diskMonitorDone
+	}()
 	var throttler progressThrottler
-	res, err := m.downloader.Download(jobCtx, hls.DownloadOptions{
+	res, err := m.downloader.Download(downloadCtx, hls.DownloadOptions{
 		JobDir:      jobDir,
 		PlaylistURL: job.PlaylistURL,
 		Concurrency: settings.DownloadConcurrency,
@@ -336,6 +343,10 @@ func (m *Manager) runDownloadStage(
 			}
 		},
 	})
+	if guardErr := diskMonitorError(downloadCtx); guardErr != nil {
+		m.failJob(job, guardErr.Error(), *progress)
+		return nil, false
+	}
 	if err != nil {
 		if m.handleCtxError(jobCtx, job) {
 			return nil, false
@@ -393,8 +404,13 @@ func (m *Manager) runAssemblyStage(
 		return nil, "", false
 	}
 
-	// Leave segments intact on disk if free space dropped below guard before FFmpeg starts.
-	if err := CheckMinFreeDisk(m.freeSpace, m.dataDir, settings.MinFreeDiskGB); err != nil {
+	assemblyBytes, err := estimateAssemblyBytes(jobDir)
+	if err != nil {
+		m.failJob(job, err.Error(), *progress)
+		return nil, "", false
+	}
+	// Leave segments intact when there is not enough room for the remux output and reserve.
+	if err := CheckRequiredFreeDisk(m.freeSpace, m.dataDir, settings.MinFreeDiskGB, assemblyBytes); err != nil {
 		m.failJob(job, err.Error(), *progress)
 		return nil, "", false
 	}
@@ -410,8 +426,13 @@ func (m *Manager) runAssemblyStage(
 		durationSec = hls.PlaylistDurationSeconds(string(raw))
 	}
 
+	assemblyCtx, stopDiskMonitor, diskMonitorDone := monitorFreeDisk(jobCtx, m.freeSpace, m.dataDir, settings.MinFreeDiskGB, diskCheckInterval)
+	defer func() {
+		stopDiskMonitor(nil)
+		<-diskMonitorDone
+	}()
 	var throttler progressThrottler
-	res, err := m.remuxer.Remux(jobCtx, ffmpeg.RemuxOptions{
+	res, err := m.remuxer.Remux(assemblyCtx, ffmpeg.RemuxOptions{
 		PlaylistPath:       localPlaylist,
 		OutputPath:         outputPath,
 		DurationSeconds:    durationSec,
@@ -444,6 +465,10 @@ func (m *Manager) runAssemblyStage(
 			}
 		},
 	})
+	if guardErr := diskMonitorError(assemblyCtx); guardErr != nil {
+		m.failJob(job, guardErr.Error(), *progress)
+		return nil, "", false
+	}
 	if err != nil {
 		if m.handleCtxError(jobCtx, job) {
 			return nil, "", false
@@ -463,6 +488,49 @@ func (m *Manager) runAssemblyStage(
 		return nil, "", false
 	}
 	return completedAsm, res.OutputPath, true
+}
+
+func monitorFreeDisk(
+	parent context.Context,
+	freeFn func(string) (uint64, error),
+	dataDir string,
+	minGB int,
+	interval time.Duration,
+) (context.Context, context.CancelCauseFunc, <-chan struct{}) {
+	ctx, cancel := context.WithCancelCause(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if minGB <= 0 {
+			<-ctx.Done()
+			return
+		}
+		if interval <= 0 {
+			interval = diskCheckInterval
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := CheckMinFreeDisk(freeFn, dataDir, minGB); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel, done
+}
+
+func diskMonitorError(ctx context.Context) error {
+	err := context.Cause(ctx)
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
 }
 
 func (m *Manager) finishOrUpload(

@@ -362,17 +362,21 @@ func TestManagerRealFFmpegDownloadOnlyAndSkipMissingAndDiskGuard(t *testing.T) {
 		t.Fatalf("expected templated title rendered, got %q", failedJob.Title)
 	}
 
-	// 2. Drop disk space below guard (5 GB) -> SkipMissing queues, hits Disk Guard #2 BEFORE remux, leaving segments intact!
-	freeBytes.Store(1 << 30)
+	// 2. Keep the 5 GB reserve but not enough space for the estimated remux output.
+	freeBytes.Store(5 << 30)
 	if _, err := mgr.SkipMissing(ctx, h.user.ID, job.ID); err != nil {
 		t.Fatalf("SkipMissing: %v", err)
 	}
 	waitForCondition(t, 5*time.Second, func() bool {
 		g, _ := h.store.GetJob(ctx, job.ID)
-		return g.Status == db.JobStatusFailed && strings.Contains(g.Message, "low disk space")
-	}, "disk guard failure before remux")
+		return g.Status == db.JobStatusFailed && strings.Contains(g.Message, "assembly needs about")
+	}, "assembly space estimate failure before remux")
 	if remuxCalls.Load() != 0 {
-		t.Fatalf("expected FFmpeg not invoked when disk guard fails before remux, got %d", remuxCalls.Load())
+		t.Fatalf("expected FFmpeg not invoked when assembly estimate fails, got %d", remuxCalls.Load())
+	}
+	jobDir, _ := SafeJobDir(h.jobsDir, job.ID)
+	if !hasAnyDownloadedSegments(filepath.Join(jobDir, "segments")) {
+		t.Fatal("expected downloaded segments to remain available for retry")
 	}
 
 	// 3. Free disk space -> Retry skips download (segments already on disk!), runs real FFmpeg, completes!
@@ -395,7 +399,7 @@ func TestManagerRealFFmpegDownloadOnlyAndSkipMissingAndDiskGuard(t *testing.T) {
 	if skipped := ParseSkippedSegments(doneJob.SkippedSegments); !slices.Equal(skipped, []string{"000001.ts"}) {
 		t.Fatalf("expected skipped_segments preserved, got %v", skipped)
 	}
-	jobDir, _ := SafeJobDir(h.jobsDir, job.ID)
+	jobDir, _ = SafeJobDir(h.jobsDir, job.ID)
 	if _, _, ok := VerifyMP4(jobDir); !ok {
 		t.Fatal("expected verified match.mp4 on disk")
 	}
@@ -1459,5 +1463,81 @@ func TestWaitingSvilaMonitorAutoStartsCancelAndTimeout(t *testing.T) {
 	defer notifier.mu.Unlock()
 	if len(notifier.jobFailed) != 1 || notifier.jobFailed[0].ID != timeoutJob.ID {
 		t.Fatalf("expected NotifyJobFailed for timed-out waiting job, got %+v", notifier.jobFailed)
+	}
+}
+
+func TestEstimateAssemblyBytesUsesDownloadedSegments(t *testing.T) {
+	jobDir := t.TempDir()
+	segmentsDir := filepath.Join(jobDir, "segments")
+	if err := os.MkdirAll(filepath.Join(segmentsDir, "nested"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"000000.ts": "first",
+		"000001.ts": "second",
+		"notes.txt": "ignored",
+	} {
+		if err := os.WriteFile(filepath.Join(segmentsDir, name), []byte(content), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(segmentsDir, "nested", "000002.ts"), []byte("nested"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := estimateAssemblyBytes(jobDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != uint64(len("first")+len("second")) {
+		t.Fatalf("estimateAssemblyBytes() = %d, want %d", got, len("first")+len("second"))
+	}
+	if _, err := os.Stat(filepath.Join(segmentsDir, "000000.ts")); err != nil {
+		t.Fatalf("estimation removed a downloaded segment: %v", err)
+	}
+}
+
+func TestCheckRequiredFreeDiskIncludesAssemblyEstimate(t *testing.T) {
+	const segmentBytes = uint64(128 << 20)
+	freeBytes := uint64(1<<30) + segmentBytes - 1
+	err := CheckRequiredFreeDisk(func(string) (uint64, error) {
+		return freeBytes, nil
+	}, "/data", 1, segmentBytes)
+	var lowDisk *LowDiskSpaceError
+	if !errors.As(err, &lowDisk) {
+		t.Fatalf("expected LowDiskSpaceError, got %v", err)
+	}
+	if lowDisk.RequiredBytes != (1<<30)+segmentBytes || lowDisk.AssemblyBytes != segmentBytes {
+		t.Fatalf("unexpected required space: %+v", lowDisk)
+	}
+	if !strings.Contains(err.Error(), "assembly needs about") || !strings.Contains(err.Error(), "1 GiB reserve") {
+		t.Fatalf("error should explain assembly estimate and reserve: %v", err)
+	}
+
+	freeBytes++
+	if err := CheckRequiredFreeDisk(func(string) (uint64, error) {
+		return freeBytes, nil
+	}, "/data", 1, segmentBytes); err != nil {
+		t.Fatalf("expected enough space at threshold, got %v", err)
+	}
+}
+
+func TestDiskMonitorCancelsOnLowSpace(t *testing.T) {
+	ctx, cancel, done := monitorFreeDisk(context.Background(), func(string) (uint64, error) {
+		return 0, nil
+	}, "/data", 1, time.Millisecond)
+	defer func() {
+		cancel(nil)
+		<-done
+	}()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("disk monitor did not cancel its context")
+	}
+	var lowDisk *LowDiskSpaceError
+	if !errors.As(context.Cause(ctx), &lowDisk) {
+		t.Fatalf("expected low disk cancellation cause, got %v", context.Cause(ctx))
 	}
 }

@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +60,11 @@ func MeasureDiskUsage(dataDir, jobsDir string) DiskUsage {
 }
 
 func CheckMinFreeDisk(freeFn func(string) (uint64, error), dataDir string, minGB int) error {
-	if minGB <= 0 {
+	return CheckRequiredFreeDisk(freeFn, dataDir, minGB, 0)
+}
+
+func CheckRequiredFreeDisk(freeFn func(string) (uint64, error), dataDir string, minGB int, assemblyBytes uint64) error {
+	if minGB <= 0 && assemblyBytes == 0 {
 		return nil
 	}
 	if freeFn == nil {
@@ -68,16 +74,52 @@ func CheckMinFreeDisk(freeFn func(string) (uint64, error), dataDir string, minGB
 	if err != nil {
 		return err
 	}
-	required := uint64(minGB) << 30
+	required := assemblyBytes
+	if minGB > 0 {
+		reserve := uint64(minGB) << 30
+		if math.MaxUint64-required < reserve {
+			required = math.MaxUint64
+		} else {
+			required += reserve
+		}
+	}
 	if freeBytes < required {
 		return &LowDiskSpaceError{
 			FreeBytes:     freeBytes,
 			RequiredBytes: required,
-			MinGB:         minGB,
+			AssemblyBytes: assemblyBytes,
+			MinGB:         max(minGB, 0),
 			DataDir:       dataDir,
 		}
 	}
 	return nil
+}
+
+func estimateAssemblyBytes(jobDir string) (uint64, error) {
+	segmentsDir := filepath.Join(jobDir, "segments")
+	entries, err := os.ReadDir(segmentsDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("read segments for assembly estimate: %w", err)
+	}
+	var total uint64
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ts") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return 0, fmt.Errorf("inspect segment %s for assembly estimate: %w", entry.Name(), err)
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		size := uint64(info.Size())
+		if math.MaxUint64-total < size {
+			return 0, errors.New("segment sizes overflow assembly estimate")
+		}
+		total += size
+	}
+	return total, nil
 }
 
 func SafeJobDir(jobsDir, jobID string) (string, error) {
